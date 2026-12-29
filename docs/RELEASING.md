@@ -21,41 +21,76 @@ existing key and prints only the public key). Keep it out of the
 repository and back it up offline: losing it means shipping a new public
 key by hand. It never goes to CI.
 
-## The local signed flow (used so far)
+## Build and verify a local release
 
-On the maintainer's machine, from a clean checkout of the commit to
-release. The Cargo version and the top `CHANGELOG.md` section already say
-the new version (here `0.4.1`). The release exe is `komorebi.exe` (the
-`komorebi-gpui` package, Komorebi 1.0), the name every version since 0.1
-installed, so the installer, its shortcuts, the autostart value and the
-`mailto:` registration of an older install keep working on an update:
+Start from a clean checkout of the reviewed commit. Match the package
+versions, the top dated section of `CHANGELOG.md` and the English and
+Portuguese release text in the app. Use that changelog section for the
+release notes. Run `pwsh -File scripts/ci-local.ps1` before tagging. This
+includes the release build and both boot checks. The release job does
+not rerun the tests.
+
+The `komorebi-gpui` package builds `komorebi.exe`. Keep that filename for
+existing shortcuts, Windows startup and the `mailto:` registration. With
+the default Cargo target directory, prepare the installer on the
+maintainer's machine. If using Authenticode, sign the executable with
+`scripts/sign.ps1` before this step.
 
 ```powershell
-cargo build --release --locked -p komorebi-gpui
-pwsh scripts/build-installer.ps1 -Exe target\release\komorebi.exe -Version 0.4.1
-cargo run --example sign_update -- sign dist\komorebi-0.4.1-setup.exe 0.4.1
-gh release create v0.4.1 --title "Komorebi 0.4.1" --notes-file notes.md `
-    dist\komorebi-0.4.1-setup.exe dist\komorebi-0.4.1-setup.exe.sha256 dist\komorebi-0.4.1-setup.exe.sig
+$v = (cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json).packages |
+    Where-Object name -eq 'komorebi' | Select-Object -ExpandProperty version
+if (!$v) { throw 'No Komorebi version found' }
+$installer = "dist\komorebi-$v-setup.exe"
+pwsh scripts/build-installer.ps1 -Exe target\release\komorebi.exe -Version $v
+if ($LASTEXITCODE) { throw 'Installer build failed' }
 ```
 
-1. The build writes `target\release\komorebi.exe`; the installer script
-   writes `dist\komorebi-0.4.1-setup.exe` and prints its SHA-256. If an
-   Authenticode certificate is available, sign `komorebi.exe` before the
-   installer and the installer after it with `scripts/sign.ps1`, and only
-   then sign for the update (the Ed25519 signature covers the final bytes).
-2. `sign_update -- sign` writes `komorebi-0.4.1-setup.exe.sha256` and
-   `.sig` beside the installer.
-3. `gh release create` makes the release and its tag `v0.4.1` and uploads
-   the three files the in-app update needs, under exactly these names; the
-   notes are this version's `CHANGELOG.md` section. Optionally add the
-   portable zip, the `.pdb` and `SHA256SUMS` built by the workflow.
-4. Check it: `cargo run --example sign_update -- verify
-   dist\komorebi-0.4.1-setup.exe 0.4.1`, then Settings > About > Check for
-   updates on an older install.
+Apply any Authenticode signature to the installer now. Sign and verify
+the final installer bytes for the in-app updater.
 
-Before any release run `pwsh -File scripts/ci-local.ps1` (every CI step:
-format, clippy, tests, pins, deny, size and the boot checks). The release
-job does not run the tests again.
+```powershell
+cargo run --locked --example sign_update -- sign $installer $v
+if ($LASTEXITCODE) { throw 'Update signing failed' }
+cargo run --locked --example sign_update -- verify $installer $v
+if ($LASTEXITCODE) { throw 'Update verification failed' }
+```
+
+Use the **Package** step in [release.yml](../.github/workflows/release.yml)
+as the file list for the portable ZIP. Include the same executable used
+in the installer. Generate `SHA256SUMS` from the final files after signing.
+Keep unrelated builds out of the release directory.
+
+Check for an existing draft before creating one for tag `v<version>`.
+The tag workflow can create a draft with unsigned packages. Confirm the
+tag points to the reviewed commit and check the draft's notes and assets
+before publishing. The updater and website together need these five files.
+
+- `komorebi-<version>-setup.exe`
+- `komorebi-<version>-setup.exe.sha256`
+- `komorebi-<version>-setup.exe.sig`
+- `komorebi-<version>-portable-x64.zip`
+- `SHA256SUMS` with entries for both downloads
+
+## Refresh the website after publication
+
+1. Confirm that `gh api repos/RusticStack/komorebi/releases/latest --jq .tag_name`
+   returns the new stable tag. Download the published packages and check
+   both hashes and the installer signature. Check **Settings > About >
+   Check for updates** on an older install.
+2. In [komorebi-website](https://github.com/RusticStack/komorebi-website),
+   unset `KOMOREBI_UPSTREAM_LOCAL` and `KOMOREBI_UPSTREAM_OFFLINE`. Run
+   `pnpm sync:upstream` and review `git diff -- upstream`. A normal build
+   can fall back to the last snapshot. Only the explicit sync updates the
+   committed copy of the release, changelog, privacy notice and README.
+3. Update the English and European Portuguese summaries in
+   `src/views/Changelog.astro` and the affected help pages. Follow the
+   website README to test both online and offline builds. Submit those
+   changes and the snapshot together in a pull request.
+4. After deployment, check the [downloads](https://komorebi.rusticstack.com/download),
+   [English changelog](https://komorebi.rusticstack.com/changelog),
+   [Portuguese changelog](https://komorebi.rusticstack.com/pt/changelog)
+   and [RSS feed](https://komorebi.rusticstack.com/releases.xml). Verify
+   the latest version, filenames and hashes against the published assets.
 
 ## The CI build (`.github/workflows/release.yml`)
 
@@ -73,9 +108,11 @@ runner and does:
 4. Builds the portable zip, the debug symbols (`komorebi.pdb`) and
    `SHA256SUMS`, and keeps everything as the workflow artifact
    `komorebi-<version>`.
-5. On a tag (or by hand with "create_draft" ticked) attaches the packages
-   to a draft release `v<version>`, with this version's `CHANGELOG.md`
-   section as the notes. A tag that does not match the Cargo version of the
+5. On a tag or a manual run with `create_draft` ticked, checks for an
+   existing release or draft with that tag. If it finds one, it leaves
+   the files untouched and keeps the new packages in the workflow artifacts.
+   Otherwise it creates a draft with this version's `CHANGELOG.md` section
+   as the notes. A tag that differs from the Cargo version of the
    `komorebi` package fails the run.
 
 The artifact names are stable so that a SignPath signing request can point

@@ -8,15 +8,14 @@ all-features = true
 [advisories]
 # RustSec: known vulnerabilities, unsound, unmaintained and yanked crates.
 yanked = "deny"
-# Unmaintained (no vulnerability) crates that only the GPUI stack links
-# (crates/komorebi-gpui; docs/GPUI-MIGRATION.md): no maintained release of
-# gpui-pre 0.3.9 or gpui-kit 0.8.0 avoids them. Look again whenever those
-# pins move.
+# Maintenance notices only. Revisit these when the pinned GPUI stack moves.
+# Chrono also needs an app and IMAP migration, tracked in TODO.md.
 ignore = [
     { id = "RUSTSEC-2024-0384", reason = "instant, through gpui-base and gpui-component (GPUI Kit 0.8.0)" },
     { id = "RUSTSEC-2024-0436", reason = "paste (proc macro), through gpui-component and image's exr codec (gpui-pre 0.3.9)" },
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser, through gpui-pre and usvg/fontdb (resvg 0.45 and 0.46)" },
     { id = "RUSTSEC-2026-0206", reason = "rustybuzz, through usvg (resvg 0.45 and 0.46, GPUI's SVG icons)" },
+    { id = "RUSTSEC-2026-0543", reason = "Chrono 0.4.46 has no maintained upgrade. Calendar and mail dates, imap 2.4.1 and gpui-pre 0.3.9 require it. See TODO.md." },
 ]
 
 [licenses]
