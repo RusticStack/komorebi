@@ -75,7 +75,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 unicode-segmentation = "=1.13.3"
 # Settings > Appearance: the saved appearance and theme files (JSON). The
 # copy GPUI and Kit already link.
-serde_json = "=1.0.151"
+serde_json = "=1.0.157"
 # Server names in their xn-- form (the account form; the library's copy).
 idna = "=1.1.0"
 # The save dialog's start folder: the Downloads Known Folder (the

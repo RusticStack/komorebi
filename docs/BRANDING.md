@@ -128,8 +128,10 @@ Windows 10 and 11 show as native toasts. Windows attributes them to the process 
 tray icon, by its exe (FileDescription "Komorebi" and icon 1, the seal in `komorebi.exe`).
 No AppUserModelID or shortcut is involved, so the installer needs nothing for it. With the brand icons, `show_toast` also passes
 icon 1 at the large icon size as `hBalloonIcon` with `NIIF_USER | NIIF_LARGE_ICON`, so the toast's
-image is the neutral seal whatever the tray glyph is at that moment. (0.7 used
-`NIIF_NONE`.)
+image is the neutral seal whatever the tray glyph is at that moment.
+If Windows rejects the request, Komorebi tries to restore the tray icon
+and retries the banner once with the Windows information icon. Windows
+controls whether a banner appears and whether it makes a sound.
 
 ## Installer (`installer/`)
 

@@ -14,14 +14,10 @@
 //! writes them.
 
 use gpui::{Context, EventEmitter, Window};
-use komorebi::db::Db;
-use komorebi::notify::{Content, NewMessage, Notifier, Settings, Toast};
+use komorebi::db::{Db, InboxNotifications};
+use komorebi::notify::{Arrivals, Content, Notifier, Settings, Toast};
 use komorebi_i18n::{tr, trn};
 use std::rc::Rc;
-
-/// Messages read at most per check, so a first sync of a big inbox stays
-/// one "N new messages" notification.
-const READ_AT_MOST: usize = 200;
 
 /// What the tray asks of the main window.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +27,8 @@ pub enum TrayEvent {
     Show,
     /// Check mail: a Refresh.
     CheckMail,
+    /// A tray menu change can make the last notification test obsolete.
+    PauseChanged,
     /// Quit: really exit (drafts and tabs saved, the icon removed).
     Quit,
     /// A notification was clicked: the window comes back with this message
@@ -41,77 +39,33 @@ pub enum TrayEvent {
     Mailto(komorebi::mail::render::links::Mailto),
 }
 
-/// The notification marks the Slint app keeps (`Notes`).
+/// Notification marks for the current cache.
 #[derive(Default)]
 pub struct Notes {
     notifier: Notifier,
-    /// Only messages stored after this id are new.
-    after: i64,
-    /// An inbox is still doing its first sync: what it stores is old mail,
-    /// so nothing notifies until it is done.
-    settling: bool,
-    /// The cache's last message id at the last look: while it stays, no
-    /// message was stored and the check reads nothing more (it runs on
-    /// every status change, `MainWindow::check_new_mail`).
-    seen_max: i64,
+    inboxes: InboxNotifications,
 }
 
 impl Notes {
-    /// Remember where the cache ends (older mail never notifies) and
-    /// whether an inbox still awaits its first sync.
+    /// Remember where each inbox starts. Older mail never notifies.
     pub fn begin(&mut self, db: &Db) {
-        self.after = db.max_message_id().unwrap_or(0);
-        self.seen_max = self.after;
-        self.settling = db.inbox_awaits_first_sync().unwrap_or(false);
+        *self = Self::default();
+        let _ = self.inboxes.take_new(db);
     }
 
-    /// The unread inbox mail stored since the last call, as `(account,
-    /// message, sender, subject)`, and the mark moved past it. While an
-    /// inbox is doing its first sync what is stored is old mail: it is
-    /// skipped, and notifying starts with the call after the sync completed.
-    pub fn take_new(&mut self, db: &Db) -> Vec<(i64, i64, String, String)> {
-        if self.settling {
-            self.after = db.max_message_id().unwrap_or(self.after);
-            self.seen_max = self.after;
-            self.settling = db.inbox_awaits_first_sync().unwrap_or(false);
-            return Vec::new();
-        }
-        // Nothing stored since the last look (MAX of the row id is one
-        // index step): the inbox query is skipped.
-        let Ok(max) = db.max_message_id() else {
-            return Vec::new();
-        };
-        if max == self.seen_max {
-            return Vec::new();
-        }
-        self.seen_max = max;
-        let Ok(found) = db.new_unread_inbox(self.after, READ_AT_MOST) else {
-            return Vec::new();
-        };
-        if let Some(last) = found.last() {
-            self.after = last.1;
-        }
-        found
+    /// The unread arrivals since the last successful check.
+    pub fn take_new(&mut self, db: &Db) -> Vec<Arrivals> {
+        self.inboxes.take_new(db).unwrap_or_default()
     }
 
     /// The toast for the mail stored since the last call, if the settings
     /// and the window allow one (`focused`: the window is in front).
     pub fn decide(&mut self, db: &Db, focused: bool) -> Option<Toast> {
-        let found = self.take_new(db);
-        if found.is_empty() {
+        let events = self.take_new(db);
+        if events.is_empty() {
             return None;
         }
-        let events: Vec<NewMessage> = found
-            .into_iter()
-            .map(|(account_id, message_id, sender, subject)| NewMessage {
-                account_id,
-                message_id,
-                sender,
-                subject,
-            })
-            .collect();
         let s = db.settings().ok()?;
-        let accounts = db.accounts().ok()?;
         let settings = Settings {
             paused: s.notify_paused || !s.notify,
             content: if s.notify_detail {
@@ -119,9 +73,9 @@ impl Notes {
             } else {
                 Content::Generic
             },
-            enabled_accounts: accounts
+            enabled_accounts: events
                 .iter()
-                .map(|a| a.id)
+                .map(|e| e.target.account_id)
                 .filter(|id| !s.notify_off.contains(id))
                 .collect(),
         };
@@ -169,22 +123,60 @@ pub mod text {
         tr!("Open Komorebi to read them.")
     }
 
+    // An embedded NUL terminates the shell string. An empty body would
+    // withdraw a notification instead of displaying it.
+    fn header(value: &str, fallback: impl FnOnce() -> String) -> String {
+        let clean = value.replace(char::is_control, " ");
+        let text = clean.trim();
+        if text.is_empty() {
+            fallback()
+        } else {
+            text.to_owned()
+        }
+    }
+
     /// A toast's title and body.
     pub fn toast(toast: &Toast) -> (String, String) {
         match toast {
             Toast::Message {
                 sender, subject, ..
-            } => {
-                let subject = if subject.trim().is_empty() {
-                    crate::views::mail::text::no_subject()
-                } else {
-                    subject.clone()
-                };
-                (sender.clone(), subject)
-            }
+            } => (
+                header(sender, new_mail),
+                header(subject, crate::views::mail::text::no_subject),
+            ),
             Toast::NewMail { .. } => (new_mail(), new_mail_body()),
             Toast::Burst { count, .. } => (burst(*count), burst_body()),
         }
+    }
+}
+
+/// A manual test checks Windows delivery without consuming mail or opening a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotificationCheck {
+    Off,
+    Paused,
+    Unavailable,
+    Accepted,
+}
+
+fn check_banner(db: &Db, send: impl FnOnce(&str, &str) -> bool) -> NotificationCheck {
+    // The tray can change the pause switch while Settings is already open.
+    let Ok(s) = db.settings() else {
+        return NotificationCheck::Unavailable;
+    };
+    if !s.notify {
+        return NotificationCheck::Off;
+    }
+    if s.notify_paused {
+        return NotificationCheck::Paused;
+    }
+    if send(
+        &tr!("Komorebi notification test"),
+        &tr!("This is a test. No email was sent."),
+    ) {
+        NotificationCheck::Accepted
+    } else {
+        NotificationCheck::Unavailable
     }
 }
 
@@ -280,9 +272,7 @@ impl Tray {
         self.notify_new_mail(focused);
     }
 
-    /// The cache changed (a sync pass, a recount): new mail is found by
-    /// message id, not by the unread total, so a message read in the same
-    /// refresh never hides a new one (the Slint app's `show_unread`).
+    /// Check by inbox UID so a read in the same refresh cannot hide an arrival.
     /// Returns the toast decided, if any.
     pub fn check_new(&mut self, focused: bool) -> Option<Toast> {
         self.notify_new_mail(focused)
@@ -297,6 +287,33 @@ impl Tray {
         }
         #[cfg(not(windows))]
         let _ = unread;
+    }
+
+    pub(crate) fn forget_account(&mut self, account: i64) {
+        self.notes.notifier.forget_account(account);
+        self.notes.inboxes.forget_account(account);
+        #[cfg(windows)]
+        if let Some(shell) = &self.shell {
+            shell.forget_account(account);
+        }
+    }
+
+    pub(crate) fn test_notification(&self) -> NotificationCheck {
+        let result = check_banner(&self.db, |title, body| {
+            #[cfg(windows)]
+            if let Some(shell) = &self.shell {
+                return shell.show_toast(title, body, None);
+            }
+            #[cfg(not(windows))]
+            let _ = (title, body);
+            false
+        });
+        if result == NotificationCheck::Paused && !self.has_icon() {
+            // Don't direct the user to a missing tray menu.
+            NotificationCheck::Unavailable
+        } else {
+            result
+        }
     }
 
     fn notify_new_mail(&mut self, focused: bool) -> Option<Toast> {
@@ -323,18 +340,27 @@ impl Tray {
             ShellEvent::CheckMail => cx.emit(TrayEvent::CheckMail),
             ShellEvent::TogglePause => {
                 let paused = !self.db.settings().is_ok_and(|s| s.notify_paused);
-                if let Some(shell) = &self.shell {
-                    shell.set_paused(paused);
-                }
-                if let Err(e) = self
+                match self
                     .db
                     .set_setting("notify_paused", if paused { "1" } else { "0" })
                 {
-                    eprintln!("komorebi-gpui: saving notify_paused: {e:#}");
+                    Ok(()) => {
+                        if let Some(shell) = &self.shell {
+                            shell.set_paused(paused);
+                        }
+                        cx.emit(TrayEvent::PauseChanged);
+                    }
+                    Err(e) => eprintln!("komorebi-gpui: saving notify_paused: {e:#}"),
                 }
             }
             ShellEvent::Quit => cx.emit(TrayEvent::Quit),
-            ShellEvent::ToastClicked(target) => cx.emit(TrayEvent::OpenMessage(target.message_id)),
+            ShellEvent::ToastClicked(target) => {
+                if self.db.notification_target_matches(target).unwrap_or(false) {
+                    cx.emit(TrayEvent::OpenMessage(target.message_id));
+                } else {
+                    cx.emit(TrayEvent::Show);
+                }
+            }
         }
     }
 }
@@ -347,6 +373,27 @@ fn labels() -> komorebi::win_shell::TrayLabels {
         pause_notifications: text::pause(),
         quit: text::quit(),
     }
+}
+
+/// Both new-mail checks consume arrivals. A hidden or minimized window can
+/// still report active while the activation change is queued.
+pub fn focused_for_mail(window: &Window) -> bool {
+    #[cfg(windows)]
+    if let Some(hwnd) = crate::snapshot::window_handle(window) {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, IsIconic, IsWindowVisible,
+        };
+        let hwnd = HWND(hwnd as *mut core::ffi::c_void);
+        // SAFETY: GPUI owns this live top-level HWND. Both activation and
+        // visibility callbacks can still be queued immediately after SW_HIDE.
+        return unsafe {
+            GetForegroundWindow() == hwnd
+                && IsWindowVisible(hwnd).as_bool()
+                && !IsIconic(hwnd).as_bool()
+        };
+    }
+    window.is_visible() && window.is_window_active()
 }
 
 /// Whether the unread count going from `before` to `now` flashes the
@@ -407,6 +454,10 @@ mod tests {
     use komorebi_i18n::with_lang;
 
     fn account(db: &Db) -> (i64, i64) {
+        named_account(db, "me@example.invalid")
+    }
+
+    fn named_account(db: &Db, email: &str) -> (i64, i64) {
         let server = |host: &str| Server {
             host: host.into(),
             port: 993,
@@ -414,7 +465,7 @@ mod tests {
         };
         let id = db
             .add_account(&NewAccount {
-                email: "me@example.invalid".into(),
+                email: email.into(),
                 name: String::new(),
                 imap: server("imap.example.invalid"),
                 smtp: server("smtp.example.invalid"),
@@ -456,14 +507,11 @@ mod tests {
         assert!(db.inbox_awaits_first_sync().unwrap());
         let mut notes = Notes::default();
         notes.begin(&db);
-        assert!(notes.settling);
         mail(&mut db, acc, inbox, 1);
         mail(&mut db, acc, inbox, 2);
         assert!(notes.take_new(&db).is_empty());
         mail(&mut db, acc, inbox, 3);
         assert!(notes.take_new(&db).is_empty());
-        assert!(notes.settling);
-        assert_eq!(notes.after, db.max_message_id().unwrap());
         mail(&mut db, acc, inbox, 4);
         db.finish_folder(
             inbox,
@@ -476,14 +524,273 @@ mod tests {
         .unwrap();
         assert!(!db.inbox_awaits_first_sync().unwrap());
         assert!(notes.take_new(&db).is_empty());
-        assert!(!notes.settling);
         mail(&mut db, acc, inbox, 5);
         let found = notes.take_new(&db);
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].0, acc);
-        assert_eq!(found[0].2, "ana@example.invalid");
-        assert_eq!(found[0].3, "Subject 5");
+        assert_eq!(found[0].target.account_id, acc);
+        assert_eq!(found[0].sender, "ana@example.invalid");
+        assert_eq!(found[0].subject, "Subject 5");
         assert!(notes.take_new(&db).is_empty());
+    }
+
+    #[test]
+    fn a_manual_notification_respects_pause_and_never_consumes_mail() {
+        let cache = crate::test_support::TempCache::new("notes-manual");
+        let mut db = cache.open();
+        let (acc, inbox) = account(&db);
+        db.set_rule_mark(inbox, 0, 1).unwrap();
+        let mut notes = Notes::default();
+        notes.begin(&db);
+        mail(&mut db, acc, inbox, 1);
+        db.set_rule_mark(inbox, 0, 2).unwrap();
+        db.set_setting("notify", "0").unwrap();
+        assert_eq!(
+            check_banner(&db, |_, _| unreachable!()),
+            NotificationCheck::Off
+        );
+        db.set_setting("notify", "1").unwrap();
+        db.set_setting("notify_paused", "1").unwrap();
+        assert_eq!(
+            check_banner(&db, |_, _| unreachable!()),
+            NotificationCheck::Paused
+        );
+        db.set_setting("notify_paused", "0").unwrap();
+        assert_eq!(
+            check_banner(&db, |_, _| false),
+            NotificationCheck::Unavailable
+        );
+        for lang in [Lang::En, Lang::PtPt] {
+            with_lang(lang, || {
+                let result = check_banner(&db, |title, body| {
+                    assert!(title.contains("Komorebi"));
+                    assert!(!body.contains("Subject 1"));
+                    assert!(!body.contains("ana@example.invalid"));
+                    assert!(!body.is_empty());
+                    true
+                });
+                assert_eq!(result, NotificationCheck::Accepted);
+            });
+        }
+        assert!(
+            matches!(notes.decide(&db, false), Some(Toast::Message { target, .. }) if target.uid == 1)
+        );
+        assert!(notes.decide(&db, false).is_none());
+    }
+
+    #[test]
+    fn empty_or_malformed_headers_still_make_a_localized_banner() {
+        let target = komorebi::notify::Target {
+            account_id: 1,
+            message_id: 2,
+            folder_id: 3,
+            uidvalidity: 7,
+            uid: 4,
+        };
+        for lang in [Lang::En, Lang::PtPt] {
+            with_lang(lang, || {
+                let toast = Toast::Message {
+                    sender: "\0 \r".into(),
+                    subject: "\0\n".into(),
+                    target,
+                };
+                assert_eq!(
+                    text::toast(&toast),
+                    (text::new_mail(), crate::views::mail::text::no_subject())
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn a_waiting_inbox_cannot_mute_a_synced_one_after_restart() {
+        let cache = crate::test_support::TempCache::new("notes-waiting");
+        let mut db = cache.open();
+        let (acc, inbox) = account(&db);
+        let (waiting, other) = named_account(&db, "waiting@example.invalid");
+        db.set_uidvalidity(inbox, 7).unwrap();
+        db.set_rule_mark(inbox, 7, 2).unwrap();
+        mail(&mut db, acc, inbox, 1);
+        let mut notes = Notes::default();
+        notes.begin(&db);
+        mail(&mut db, waiting, other, 50);
+        mail(&mut db, acc, inbox, 2);
+        // A whole sync may have finished by the time the UI handles the event.
+        db.set_rule_mark(inbox, 7, 3).unwrap();
+        assert!(matches!(
+            notes.decide(&db, false),
+            Some(Toast::Message { target, subject, .. })
+                if target.account_id == acc && subject == "Subject 2"
+        ));
+        assert!(notes.decide(&db, false).is_none());
+    }
+
+    #[test]
+    fn a_large_burst_counts_every_arrival_without_muting_another_inbox() {
+        let cache = crate::test_support::TempCache::new("notes-burst");
+        let mut db = cache.open();
+        let (acc, inbox) = account(&db);
+        let (other, second) = named_account(&db, "other@example.invalid");
+        for folder in [inbox, second] {
+            db.set_rule_mark(folder, 0, 1).unwrap();
+        }
+        let mut notes = Notes::default();
+        notes.begin(&db);
+        let batch = |start| {
+            (start..start + 201)
+                .rev()
+                .map(|uid| NewHeader {
+                    uid,
+                    ..NewHeader::default()
+                })
+                .collect::<Vec<_>>()
+        };
+        db.insert_headers(acc, inbox, &batch(1)).unwrap();
+        db.set_rule_mark(inbox, 0, 202).unwrap();
+        assert!(matches!(
+            notes.decide(&db, false),
+            Some(Toast::Burst { count: 201, target }) if target.uid == 201
+        ));
+        assert!(notes.decide(&db, false).is_none());
+
+        db.set_setting("notify_off", &acc.to_string()).unwrap();
+        db.insert_headers(acc, inbox, &batch(202)).unwrap();
+        db.set_rule_mark(inbox, 0, 403).unwrap();
+        mail(&mut db, other, second, 1);
+        db.set_rule_mark(second, 0, 2).unwrap();
+        assert!(matches!(
+            notes.decide(&db, false),
+            Some(Toast::Message { target, .. }) if target.account_id == other
+        ));
+        db.delete_setting("notify_off").unwrap();
+        assert!(notes.decide(&db, false).is_none());
+    }
+
+    #[test]
+    fn newest_first_backfill_and_uidvalidity_resets_stay_silent() {
+        let cache = crate::test_support::TempCache::new("notes-reset");
+        let mut db = cache.open();
+        let (acc, inbox) = account(&db);
+        let mut notes = Notes::default();
+        notes.begin(&db);
+        for validity in [7, 8] {
+            db.set_uidvalidity(inbox, validity).unwrap();
+            assert!(notes.decide(&db, false).is_none());
+            db.set_rule_mark(inbox, validity, 10).unwrap();
+            assert!(notes.decide(&db, false).is_none());
+            mail(&mut db, acc, inbox, 9);
+            mail(&mut db, acc, inbox, 1);
+            assert!(notes.decide(&db, false).is_none());
+            // A read header arrives before an older unread header in the same pass.
+            db.insert_headers(
+                acc,
+                inbox,
+                &[NewHeader {
+                    uid: 11,
+                    seen: true,
+                    ..NewHeader::default()
+                }],
+            )
+            .unwrap();
+            assert!(notes.decide(&db, false).is_none());
+            mail(&mut db, acc, inbox, 10);
+            db.set_rule_mark(inbox, validity, 12).unwrap();
+            assert!(matches!(
+                notes.decide(&db, false),
+                Some(Toast::Message { target, .. }) if target.uid == 10 && target.uidvalidity == validity
+            ));
+        }
+    }
+
+    #[test]
+    fn replacing_an_account_rearms_an_inbox_with_identical_ids() {
+        let cache = crate::test_support::TempCache::new("notes-account-reuse");
+        let mut db = cache.open();
+        let mut tray = Tray::new(Rc::new(cache.open()));
+        let mut old = None;
+        for email in ["before@example.invalid", "after@example.invalid"] {
+            let (acc, inbox) = named_account(&db, email);
+            db.set_uidvalidity(inbox, 7).unwrap();
+            db.set_rule_mark(inbox, 7, 1).unwrap();
+            assert!(tray.check_new(false).is_none());
+            mail(&mut db, acc, inbox, 1);
+            db.set_rule_mark(inbox, 7, 2).unwrap();
+            let Some(Toast::Message { target, .. }) = tray.check_new(false) else {
+                panic!("expected one notification per account");
+            };
+            if let Some(previous) = old {
+                assert_eq!(previous, target);
+            }
+            assert!(tray.check_new(false).is_none());
+            old = Some(target);
+            db.remove_account(acc).unwrap();
+            tray.forget_account(acc);
+        }
+    }
+
+    #[test]
+    fn replacing_the_highest_cache_row_still_notifies_once() {
+        let cache = crate::test_support::TempCache::new("notes-reuse");
+        let mut db = cache.open();
+        let (acc, inbox) = account(&db);
+        db.finish_folder(
+            inbox,
+            Fp {
+                uidnext: 1,
+                messages: 0,
+                hms: 1,
+            },
+        )
+        .unwrap();
+        let mut notes = Notes::default();
+        notes.begin(&db);
+        mail(&mut db, acc, inbox, 1);
+        let Some(Toast::Message { target, .. }) = notes.decide(&db, false) else {
+            panic!("expected the first message");
+        };
+        assert!(db.notification_target_matches(target).unwrap());
+        db.delete_uids(inbox, &[1]).unwrap();
+        mail(&mut db, acc, inbox, 2);
+        assert_eq!(db.max_message_id().unwrap(), target.message_id);
+        assert!(!db.notification_target_matches(target).unwrap());
+        assert!(matches!(
+            notes.decide(&db, false),
+            Some(Toast::Message { subject, .. }) if subject == "Subject 2"
+        ));
+        assert!(notes.decide(&db, false).is_none());
+    }
+
+    #[gpui_kit::test]
+    fn hidden_window_with_stale_activation_allows_a_single_notification(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::test_support as t;
+        t::init_app(cx);
+        let (window, _) = t::open_main(cx, t::plain_init());
+        t::in_window(cx, window, |win, _| win.activate_window());
+        cx.run_until_parked();
+        let cache = t::TempCache::new("notes-hidden");
+        let mut db = cache.open();
+        let (acc, inbox) = account(&db);
+        db.set_rule_mark(inbox, 0, 1).unwrap();
+        let mut notes = Notes::default();
+        notes.begin(&db);
+        mail(&mut db, acc, inbox, 1);
+        db.set_rule_mark(inbox, 0, 2).unwrap();
+        t::in_window(cx, window, |win, _| {
+            assert!(focused_for_mail(win));
+            assert!(notes.decide(&db, focused_for_mail(win)).is_none());
+        });
+        cx.simulate_window_visibility_change(window, gpui::WindowVisibility::Hidden);
+        mail(&mut db, acc, inbox, 2);
+        db.set_rule_mark(inbox, 0, 3).unwrap();
+        t::in_window(cx, window, |win, _| {
+            assert!(win.is_window_active());
+            assert!(matches!(
+                notes.decide(&db, focused_for_mail(win)),
+                Some(Toast::Message { target, .. }) if target.uid == 2
+            ));
+            assert!(notes.decide(&db, focused_for_mail(win)).is_none());
+        });
     }
 
     /// The taskbar flashes for a rise while the window is behind, with the
@@ -543,7 +850,7 @@ mod tests {
         .unwrap();
         let mut notes = Notes::default();
         notes.begin(&db);
-        assert!(!notes.settling);
+        assert!(!db.inbox_awaits_first_sync().unwrap());
         assert!(notes.take_new(&db).is_empty());
         db.insert_headers(
             acc,
@@ -605,6 +912,9 @@ mod tests {
                 target: komorebi::notify::Target {
                     account_id: acc,
                     message_id: 1,
+                    folder_id: inbox,
+                    uidvalidity: 0,
+                    uid: 1,
                 },
             });
             assert_eq!(

@@ -363,6 +363,16 @@ impl Db {
         Ok(n)
     }
 
+    /// Best available lower bound for future arrivals if SELECT omitted UIDNEXT.
+    pub(crate) fn next_cached_uid(&self, folder_id: i64) -> Result<u32> {
+        let high: u32 = self.conn.query_row(
+            "SELECT COALESCE(MAX(uid), 0) FROM messages WHERE folder_id = ?1",
+            [folder_id],
+            |r| r.get(0),
+        )?;
+        Ok(high.saturating_add(1))
+    }
+
     /// A folder's rules watermark: (UIDVALIDITY, first UID rules act on).
     pub fn rule_mark(&self, folder_id: i64) -> Result<Option<(u32, u32)>> {
         Ok(self

@@ -408,6 +408,10 @@ impl MainWindow {
         let Some(mounted) = self.place.take() else {
             return;
         };
+        // The Settings toggle and the folder pane bypass the editor's Back button.
+        if let Kind::Settings(settings, _) = &mounted.kind {
+            settings.update(cx, |s, cx| s.close_theme_editor(cx));
+        }
         if matches!(mounted.kind, Kind::Contacts)
             && let Some(contacts) = &self.contacts
         {
@@ -496,6 +500,9 @@ impl MainWindow {
             }
             SettingsEvent::Redownload(id) => self.redownload(*id, window, cx),
             SettingsEvent::AccountRemoved(id) => {
+                if let Some(tray) = &self.tray {
+                    tray.update(cx, |tray, _| tray.forget_account(*id));
+                }
                 if let Some(hub) = &self.hub {
                     hub.update(cx, |hub, cx| hub.remove_account(*id, cx));
                 }
@@ -504,6 +511,17 @@ impl MainWindow {
             SettingsEvent::OpenLink(url) => open_link(url, window, cx),
             // Every tip due again, over the mail (`window/tips.rs`).
             SettingsEvent::ShowTips => self.show_tips_again(window, cx),
+            SettingsEvent::TestNotification => {
+                if let Some(settings) = self.settings() {
+                    let result = self
+                        .tray
+                        .as_ref()
+                        .map_or(crate::tray::NotificationCheck::Unavailable, |tray| {
+                            tray.read(cx).test_notification()
+                        });
+                    settings.update(cx, |s, cx| s.show_notification_check(result, window, cx));
+                }
+            }
             SettingsEvent::RestartNow => {
                 restart();
                 self.quit(cx);

@@ -562,6 +562,140 @@ mod port {
         test_support::set_lang(cx, Lang::En);
     }
 
+    #[gpui::test]
+    fn notification_test_is_explicit_and_never_changes_settings(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestQueryExt as _;
+        let f = open(cx, "settings-notification-test", services::refusing());
+        in_window(cx, f.window, |window, cx| {
+            f.view
+                .update(cx, |v, cx| v.show(Section::General, window, cx));
+        });
+        cx.run_until_parked();
+        assert!(!f.events().contains(&SettingsEvent::TestNotification));
+        let before = f.db().settings().unwrap();
+        in_window(cx, f.window, |window, cx| {
+            // The notification group can be below the fold at larger text sizes.
+            let centre = window.find_by_label("Test notification").bounds().center();
+            let y = gpui::px(test_support::WINDOW_SIZE.1 / 2.) - centre.y;
+            f.view
+                .read(cx)
+                .scroll
+                .set_offset(gpui::point(gpui::px(0.), y));
+            window.render_frame(cx);
+            assert_named(window, "Test notification", Role::Button);
+            test_support::click_named(window, "Test notification", cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            f.events()
+                .iter()
+                .filter(|e| **e == SettingsEvent::TestNotification)
+                .count(),
+            1
+        );
+        let after = f.db().settings().unwrap();
+        assert_eq!(before.notify, after.notify);
+        assert_eq!(before.notify_paused, after.notify_paused);
+        in_window(cx, f.window, |window, cx| {
+            f.view.update(cx, |v, cx| {
+                v.notification_check = Some(crate::tray::NotificationCheck::Off);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_named(
+                window,
+                "Turn on Notifications for new mail to run this test.",
+                Role::Status,
+            );
+            f.view
+                .update(cx, |v, cx| v.set_setting(Setting::Notify(true), cx));
+            assert!(f.view.read(cx).notification_check.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn notification_button_fits_both_languages_at_desktop_and_compact_widths(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{point, px, size};
+        use gpui_kit::test::TestQueryExt as _;
+        let f = open(cx, "notification-layout", services::refusing());
+        for (lang, label) in [
+            (Lang::En, "Test notification"),
+            (Lang::PtPt, "Testar notificação"),
+        ] {
+            test_support::set_lang(cx, lang);
+            for (width, height) in [(1280., 800.), (900., 700.)] {
+                cx.simulate_window_resize(f.window, size(px(width), px(height)));
+                in_window(cx, f.window, |window, cx| {
+                    f.view.update(cx, |v, cx| {
+                        v.show(Section::General, window, cx);
+                        v.scroll.set_offset(point(px(0.), px(0.)));
+                    });
+                });
+                cx.run_until_parked();
+                in_window(cx, f.window, |window, cx| {
+                    let scroll = &f.view.read(cx).scroll;
+                    let centre = window.find_by_label(label).bounds().center();
+                    scroll.set_offset(point(px(0.), px(height / 2.) - centre.y));
+                    window.render_frame(cx);
+                    assert_named(window, label, Role::Button);
+                    let bounds = window.find_by_label(label).bounds();
+                    assert!(bounds.left() >= px(0.) && bounds.right() <= px(width));
+                    assert!(bounds.top() >= px(0.) && bounds.bottom() <= px(height));
+                });
+            }
+        }
+        test_support::set_lang(cx, Lang::En);
+    }
+
+    #[gpui::test]
+    fn notification_result_stays_visible_at_minimum_size_with_larger_text(cx: &mut TestAppContext) {
+        use crate::theme::{self, ThemeInput};
+        use gpui::{point, px, size};
+        use gpui_kit::test::TestQueryExt as _;
+        let f = open(cx, "notification-status-size", services::refusing());
+        let (width, height) = crate::window::MIN_SIZE;
+        cx.simulate_window_resize(f.window, size(px(width), px(height)));
+        cx.update(|cx| {
+            let system = komorebi::theme::SystemTheme {
+                text_scale: 1.5,
+                animate: false,
+                ..Default::default()
+            };
+            theme::install(ThemeInput::new(ThemeChoice::Light, system), cx);
+        });
+        in_window(cx, f.window, |window, cx| {
+            f.view
+                .update(cx, |v, cx| v.show(Section::General, window, cx));
+        });
+        cx.run_until_parked();
+        in_window(cx, f.window, |window, cx| {
+            // Start with just the button in view. The result appears below it.
+            let scroll = f.view.read(cx).scroll.clone();
+            let bottom = window.find_by_label("Test notification").bounds().bottom();
+            scroll.set_offset(point(px(0.), scroll.bounds().bottom() - bottom));
+            window.render_frame(cx);
+            let button = window.find_by_label("Test notification").bounds();
+            assert!(button.left() >= px(0.) && button.right() <= px(width));
+            f.view.update(cx, |v, cx| {
+                v.show_notification_check(crate::tray::NotificationCheck::Accepted, window, cx);
+            });
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            let status = window.find_by_label(
+                "Windows accepted the test. If the banner or sound is missing, check your Windows notification settings.",
+            );
+            assert_eq!(status.role(), Some(Role::Status));
+            let bounds = status.bounds();
+            let viewport = scroll.bounds();
+            assert!(
+                bounds.top() >= viewport.top() && bounds.bottom() <= viewport.bottom(),
+                "result {bounds:?} outside {viewport:?}"
+            );
+        });
+    }
+
     /// Ports `general_choices_apply_and_are_saved`.
     #[gpui::test]
     fn general_choices_apply_and_are_saved(cx: &mut TestAppContext) {
@@ -1650,6 +1784,49 @@ mod port {
             let c = cx.tokens().color;
             assert_eq!(c.pane, c.paper);
         });
+    }
+
+    #[gpui::test]
+    fn pending_picture_cannot_undo_remove_or_reset(cx: &mut TestAppContext) {
+        use crate::backdrop::{self, Backdrop};
+        use crate::theme::appearance::Appearance;
+        let f = open(cx, "settings-picture-cancel", services::refusing());
+        let source = f.path.parent().unwrap().join("test.png");
+        image::RgbaImage::new(8, 8).save(&source).unwrap();
+        let kept = backdrop::picture(&f.path);
+        for reset in [false, true] {
+            in_window(cx, f.window, |window, cx| {
+                f.view.update(cx, |v, cx| {
+                    v.take_picture(source.clone(), (8, 8), window, cx)
+                });
+            });
+            cx.run_until_parked();
+            assert!(kept.is_file());
+            // Both actions in one turn: the replacement cannot finish first.
+            in_window(cx, f.window, |window, cx| {
+                f.view.update(cx, |v, cx| {
+                    let mut bg = v.appearance(cx).background;
+                    bg.dim = 15;
+                    v.set_background(bg, true, window, cx);
+                    v.take_picture(source.clone(), (4, 4), window, cx);
+                    if reset {
+                        v.reset_appearance(window, cx);
+                    } else {
+                        v.remove_picture(window, cx);
+                    }
+                });
+            });
+            cx.run_until_parked();
+            let saved = Appearance::from_setting(&f.db().settings().unwrap().appearance);
+            assert!(!saved.background.picture);
+            assert_eq!(saved.background.dim, if reset { 0 } else { 15 });
+            assert!(!cx.read(Backdrop::holds_picture));
+            assert!(!kept.exists());
+            assert_eq!(
+                std::fs::read_dir(backdrop::dir(&f.path)).unwrap().count(),
+                0
+            );
+        }
     }
 
     /// A file that is not a picture is refused in plain words.

@@ -1723,11 +1723,7 @@ mod tests {
         )
         .unwrap();
         let (_, data) = server.finish();
-        // The transport ends the data with one more CRLF before the dot.
-        assert_eq!(
-            data.trim_end(),
-            std::str::from_utf8(&raw).unwrap().trim_end()
-        );
+        assert_eq!(data.as_bytes(), raw.as_slice());
         let msg = mail_parser::MessageParser::default()
             .parse(data.as_bytes())
             .unwrap();

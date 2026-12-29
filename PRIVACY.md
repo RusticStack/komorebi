@@ -1,6 +1,6 @@
 # Komorebi Privacy Statement
 
-Last updated: 2026-10-23
+Last updated: 2026-12-28
 
 Komorebi is a local-first email client with zero telemetry. It does not
 collect analytics, run ads, upload crash reports, or send mailbox content
@@ -17,12 +17,13 @@ when that development switch is set), except the passwords:
 | `cache.sqlite3` (with `cache.sqlite3-wal` and `-shm`) | Accounts (no passwords), settings, account icons (fetched or chosen, as small PNGs), folders, message headers and previews, downloaded messages, drafts, the Outbox, invitation answers, the address index, the image-sender list | With the file; per account when it is removed |
 | `cache.sqlite3`, rules tables | Your rules (names, conditions, actions) and the activity of automatic runs: time, rule name, the message's Message-ID, subject and sender, what was done and where to, at most 500 lines per account. Nothing of it leaves this computer; the diagnostics log gets counts only | With the file; per account when it is removed; Clear activity removes the activity |
 | `cache.drafts\<draft number>\` | Copies of a draft's attachments | With the draft |
+| `cache.appearance\background.png` | A local PNG copy of your chosen background, scaled down if needed. Encoding uses a temporary `.part` file beside it. | Remove picture, Reset appearance or Remove all data removes the copy. Remove all data also removes interrupted encodes. |
 | `cache.sqlite3.key` (only for an encrypted cache) | The cache's key, protected by Windows (DPAPI) for your Windows user | With the cache, by Remove all data |
 | `cache.open\<random>\` | Attachments you opened | At the next start |
 | `crash.log`, `crash.seen` | One line per crash: time, version, thread, source line (no mail) | By hand (capped at 64 KB) |
 | `logs\komorebi.log` (`.1`, `.2`) | Only if you turn on the diagnostics log: server command names, codes, timings (no mail) | By hand (capped at 1 MB each) |
 | `cache.damaged-<date>.sqlite3` (and its `-wal`, `-shm`, `.drafts`) | A damaged cache, renamed aside as it was | By hand |
-| `cache.sqlite3` | Contacts and address books: names, email addresses, phone numbers, organization, job title, notes, groups, the vCards as last synced, sync tokens and ETags, a contact's local version while a sync conflict waits, and each account's CardDAV address and user name (plaintext, like the rest of the cache) | With the file; synced books when sync is turned off and removed, or with their account |
+| `cache.sqlite3` | Contacts and address books, including names, email addresses, phone numbers, organization, job title, notes, groups, synced vCards, sync tokens and ETags, local versions awaiting conflict resolution, and each account's CardDAV address and user name | With the file, when you remove a synced book or with its account |
 | Windows Credential Manager, generic credential `account:<n>:password.komorebi` (`<n>` is the account's number in the cache) | The account's password | When the account is removed |
 | Windows Credential Manager, generic credential `account:<n>:dav.komorebi` | Only if "Same as the mail password" is off: the CardDAV password | When the account is removed |
 
@@ -47,7 +48,8 @@ this computer only. Outlook's saved passwords are never read: the value
 names that hold them are skipped before any data is asked for. It only
 reads, never changes Outlook's keys or files, and sends nothing; the
 first-run welcome reads them when it opens, to know whether to offer the
-import. What it found is kept in memory while the list shows. Only what
+import. Offline runs (`KOMOREBI_OFFLINE`) and snapshots skip this lookup.
+What it found is kept in memory while the list shows. Only what
 you tick is written to the cache: the signatures when you press
 Continue, each account when you sign in to it. The new Outlook keeps its
 accounts and signatures online, so it has nothing here to read.
@@ -86,7 +88,8 @@ Settings → Privacy → Remove all data asks first, then:
    window is not sent, and an archive, delete or move still in its undo
    window is not done);
 3. closes the window and deletes the cache with its `-wal` and `-shm`
-   files, `cache.sqlite3.key`, `cache.drafts`, `cache.open`, `crash.log`, `crash.seen`, the
+   files, `cache.sqlite3.key`, `cache.drafts`, `cache.open`, the saved background
+   and temporary picture copies in `cache.appearance`, `crash.log`, `crash.seen`, the
    diagnostics log files (and the `logs` folder once it is empty) and
    any damaged caches set aside, then the
    `%LOCALAPPDATA%\komorebi` folder itself if nothing else is in it. A
@@ -113,7 +116,8 @@ The cache lives at `%LOCALAPPDATA%\komorebi\cache.sqlite3` and holds:
   (which named signature starts new mail, and which starts replies and
   forwards). The named signatures themselves (text, formatting and the
   pictures they hold) are stored in the cache too, and so is the
-  formatted form of each draft (`drafts.body_rich`). All of it is plaintext.
+  formatted form of each draft (`drafts.body_rich`). The cache encryption
+  setting covers these records.
   Pictures put in a draft's text are copied with its attachments (below)
   and sent with the message as inline parts; a picture's original file,
   when it was scaled down on the way in, is kept in memory only.
@@ -210,9 +214,10 @@ protected by Windows (DPAPI) for your Windows user. The choice waits in
 `cache.sqlite3.encrypt` until the next start converts the cache (crash-safe,
 both ways). A cache whose key is missing or belongs to another Windows user
 cannot be opened: Komorebi says so and offers to set it aside (dated, not
-deleted) and start a fresh cache, or to quit. The draft copies
-(`cache.drafts`) and the opened copies (`cache.open`) stay plaintext even
-then, and the setting says so. Deleting the file (and `cache.drafts`) resets
+deleted) and start a fresh cache, or to quit. Draft attachment copies
+(`cache.drafts`), opened attachments (`cache.open`) and the background
+picture (`cache.appearance`) remain outside the encrypted database in
+plaintext. Deleting the file (and `cache.drafts`) resets
 the app; your mail stays on the server, but unsent drafts and Outbox
 messages are lost.
 
@@ -470,14 +475,14 @@ Send.
 
 New-mail notifications are local. They are shown by Windows from the
 tray icon when the IMAP sync or IDLE connection you already have sees new
-mail; there is no push service, no cloud relay and no extra connection,
-and nothing about them is logged or sent anywhere. In Settings you choose,
-per account, whether it notifies, and whether a notification shows the
-sender and subject or only "New mail"; Windows keeps its own notification
-history and shows it on the lock screen according to your Windows
-settings, so pick "Only New mail" if that matters to you. Notifications
-can be muted from the tray menu. Komorebi remembers, in memory only, which
-messages it already notified about.
+mail. Notifications use no push service, cloud relay or extra connection.
+Komorebi never logs notification contents. It keeps only identifiers in
+memory to avoid repeating an alert and to open the message you click.
+
+Notifications show the sender and subject by default. To hide them, turn
+off **Show the sender and subject** in Settings → General. Windows controls
+banner, sound, lock screen and history settings. You can mute individual
+accounts in Settings → Accounts or pause alerts from the tray menu.
 
 Closing to the tray and starting with Windows are off by default. Turning
 "Start with Windows" on writes one value, `Komorebi`, under

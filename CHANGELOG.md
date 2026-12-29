@@ -5,6 +5,39 @@ All notable changes to Komorebi are recorded here. The format follows
 follow [Semantic Versioning](https://semver.org/). Each entry says what it
 changes in the local data (the cache, its folders and Credential Manager).
 
+## [Unreleased]
+
+### Added
+
+- **Test notification** in Settings > General lets you check Windows banners
+  and sound without waiting for mail. It uses sample text and tells you
+  when notifications are off or paused.
+
+### Fixed
+
+- **New-mail alerts in the tray** ([#1](https://github.com/RusticStack/komorebi/issues/1)).
+  An inbox waiting for its first sync or using a server without CONDSTORE
+  could silence every account. Komorebi now tracks arrivals per inbox and
+  checks whether the window is actually in front. It retries a rejected
+  Windows banner once. Windows controls banners and sounds.
+- Notification counts now include bursts over 200 messages. A deletion
+  followed by a delivery can no longer hide the new message by reusing a
+  cache row. Removing a muted account clears its mute setting.
+- Leaving Settings clears the temporary colour preview. **Fix contrast**
+  now checks intermediate text colours on mixed light and dark surfaces.
+- Removing a picture or resetting appearance cancels a pending replacement.
+  **Remove all data** also clears the saved background and temporary copies.
+- Outlook signature imports keep long names distinct and preserve the
+  corresponding account defaults. If part of an import fails, Komorebi
+  identifies the failed signatures and keeps only those selected for retry.
+- Offline demos and UI Automation checks skip local Outlook discovery.
+
+### Changed
+
+- Updated the mail parser, SMTP client, URL and JSON libraries, and
+  supporting dependencies. No cache schema change or credential migration
+  is required.
+
 ## [1.1.2] - 2026-11-16
 
 Komorebi 1.1.2 lets you choose how Komorebi looks: colour themes, your own

@@ -4,6 +4,9 @@
 //! hand-off ([`read_signatures`], [`save_signatures`]). The finding itself is
 //! `komorebi::import::outlook`; nothing here reads Outlook.
 
+use std::collections::HashSet;
+
+use komorebi::db::MAX_SIGNATURE_NAME;
 use komorebi::find::Fields;
 use komorebi::import::outlook::{self, FoundAccount, FoundSignature, Kind};
 use komorebi::providers::{self as presets, PRESETS, Security};
@@ -132,22 +135,25 @@ pub fn unsupported(a: &FoundAccount) -> bool {
 }
 
 /// A signature name not taken yet: `name`, else `name (2)`, `name (3)`…
-fn free_name(db: &komorebi::db::Db, name: &str) -> String {
-    let taken: Vec<String> = db
-        .signatures()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|s| s.name.to_lowercase())
-        .collect();
+fn free_name(taken: &HashSet<String>, name: &str) -> String {
     let base = name.trim();
     let base = if base.is_empty() { "Outlook" } else { base };
-    if !taken.contains(&base.to_lowercase()) {
-        return base.to_string();
+    // The database limits names in characters. Reserve room for the ASCII
+    // suffix before testing the name that will actually be stored.
+    let candidate = |suffix: &str| {
+        let stem: String = base
+            .chars()
+            .take(MAX_SIGNATURE_NAME - suffix.len())
+            .collect();
+        format!("{}{suffix}", stem.trim_end())
+    };
+    let mut name = candidate("");
+    let mut n = 2;
+    while taken.contains(&name.to_lowercase()) {
+        name = candidate(&format!(" ({n})"));
+        n += 1;
     }
-    (2..1000)
-        .map(|n| format!("{base} ({n})"))
-        .find(|n| !taken.contains(&n.to_lowercase()))
-        .unwrap_or_else(|| format!("{base} ({})", chrono::Utc::now().timestamp()))
+    name
 }
 
 // ==== SIGNATURE IMPORT SEAM ==================================================
@@ -188,9 +194,17 @@ pub fn read_signatures(found: Vec<FoundSignature>) -> Vec<ReadSignature> {
 /// signature id)` for each one saved, for the accounts' defaults.
 pub fn save_signatures(db: &komorebi::db::Db, read: Vec<ReadSignature>) -> Vec<(String, i64)> {
     let mut saved = Vec::new();
+    let Ok(existing) = db.signatures() else {
+        return saved;
+    };
+    let mut taken: HashSet<_> = existing
+        .into_iter()
+        .map(|s| s.name.to_lowercase())
+        .collect();
     for sig in read {
-        let name = free_name(db, &sig.name);
+        let name = free_name(&taken, &sig.name);
         if let Ok(id) = db.add_signature(&name, &sig.doc, &sig.images) {
+            taken.insert(name.to_lowercase());
             saved.push((sig.name, id));
         }
     }

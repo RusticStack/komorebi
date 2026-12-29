@@ -23,6 +23,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub mod contacts;
+mod notifications;
+pub use notifications::InboxNotifications;
 mod rule_store;
 pub use rule_store::{LogAction, LogEntry, LogOutcome};
 
@@ -1804,15 +1806,28 @@ impl Db {
     /// Remove an account with everything cached for it, its drafts and
     /// their attachment copies included.
     pub fn remove_account(&self, id: i64) -> Result<()> {
-        let drafts: Vec<i64> = self
-            .conn
+        let tx = self.write()?;
+        let drafts: Vec<i64> = tx
             .prepare_cached("SELECT id FROM drafts WHERE account_id = ?1")?
             .query_map([id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        self.conn
-            .execute("DELETE FROM accounts WHERE id = ?1", [id])?;
+        tx.execute("DELETE FROM accounts WHERE id = ?1", [id])?;
         // Its icon (`crate::favicon`).
         self.delete_setting(&format!("account_icon.{id}"))?;
+        // SQLite can assign this id to a new account. Do not pass along a mute.
+        if let Some(value) = self.setting("notify_off")? {
+            let kept = value
+                .split_whitespace()
+                .filter(|item| item.parse::<i64>() != Ok(id))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if kept.is_empty() {
+                self.delete_setting("notify_off")?;
+            } else if kept != value {
+                self.set_setting("notify_off", &kept)?;
+            }
+        }
+        tx.commit()?;
         for draft in drafts {
             self.remove_draft_folder(draft);
         }
@@ -1896,22 +1911,7 @@ impl Db {
         Ok(s)
     }
 
-    /// True while an enabled account's inbox has not completed a sync (after
-    /// a clean-slate upgrade the first sync refetches everything; that mail
-    /// must not notify).
-    pub fn inbox_awaits_first_sync(&self) -> Result<bool> {
-        Ok(self.conn.query_row(
-            &format!(
-                "SELECT EXISTS (SELECT 1 FROM folders f JOIN accounts a ON a.id = f.account_id
-                 WHERE a.enabled = 1 AND f.sync_uidnext IS NULL AND ({ROLE_SQL}) = 'inbox')"
-            ),
-            [],
-            |r| r.get(0),
-        )?)
-    }
-
-    /// The highest message id in the cache (0 when empty): new-mail
-    /// notifications only consider messages stored after it.
+    /// The highest message id in the cache (0 when empty). May fall on deletion.
     pub fn max_message_id(&self) -> Result<i64> {
         Ok(self
             .conn
@@ -1920,9 +1920,8 @@ impl Db {
             })?)
     }
 
-    /// Unread inbox messages stored after message `after` (oldest first, at
-    /// most `limit`): account id, message id, sender, subject. For the
-    /// new-mail notification only; nothing of it is kept.
+    /// Unread inbox rows after row id `after`, oldest first, at most `limit`.
+    /// Row ids can be reused. Track deliveries with [`InboxNotifications`].
     pub fn new_unread_inbox(
         &self,
         after: i64,
@@ -4307,6 +4306,21 @@ mod tests {
         let found = db.new_unread_inbox(mark, 10).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].3, "fresh");
+    }
+
+    #[test]
+    fn a_reused_account_id_does_not_inherit_the_removed_accounts_mute() {
+        let db = Db::in_memory().unwrap();
+        let kept = account_named(&db, "kept@example.invalid");
+        let gone = account_named(&db, "gone@example.invalid");
+        db.set_setting("notify_off", &format!("{kept} {gone}"))
+            .unwrap();
+        db.remove_account(gone).unwrap();
+        let added = account_named(&db, "added@example.invalid");
+        assert_eq!(added, gone);
+        assert_eq!(db.settings().unwrap().notify_off, [kept]);
+        db.remove_account(kept).unwrap();
+        assert!(db.setting("notify_off").unwrap().is_none());
     }
 
     #[test]

@@ -53,15 +53,18 @@ pub(super) struct RulePass {
 impl RulePass {
     /// The pass for folder `f` as just selected (`sel`): none unless it is
     /// the Inbox with a mark of the same UIDVALIDITY. A missing or stale
-    /// mark is set to the SELECT's UIDNEXT here.
+    /// mark is set to the SELECT's UIDNEXT here. A server that omits it
+    /// needs the first complete download to establish the boundary.
     pub(super) fn start(db: &Db, f: &Folder, sel: &imap::Selected) -> Result<Option<Self>> {
         if f.role != Role::Inbox {
             return Ok(None);
         }
         let from = match db.rule_mark(f.id)? {
-            Some((v, next)) if v == sel.uidvalidity => next,
+            Some((v, next)) if v == sel.uidvalidity && next > 0 => next,
             _ => {
-                db.set_rule_mark(f.id, sel.uidvalidity, sel.uid_next)?;
+                if sel.uid_next != 0 {
+                    db.set_rule_mark(f.id, sel.uidvalidity, sel.uid_next)?;
+                }
                 return Ok(None);
             }
         };
@@ -286,9 +289,11 @@ impl RulePass {
     /// The pass went through: write the activity and advance the mark to
     /// the SELECT's UIDNEXT (a header fetched above it was evaluated and is
     /// cached or moved, so it is never fetched again).
-    pub(super) fn finish(mut self, db: &mut Db, f: &Folder, sel: &imap::Selected) {
+    /// Returns whether the watermark advanced, even if all the headers
+    /// arrived during an earlier, interrupted sync.
+    pub(super) fn finish(mut self, db: &mut Db, f: &Folder, sel: &imap::Selected) -> Result<bool> {
         let next = sel.uid_next.max(self.from);
-        db.set_rule_mark(f.id, sel.uidvalidity, next).ok();
+        db.set_rule_mark(f.id, sel.uidvalidity, next)?;
         self.flush_log(db);
         if self.matched > 0 || self.failed > 0 {
             let moved = self
@@ -309,6 +314,7 @@ impl RulePass {
                 self.started.elapsed(),
             );
         }
+        Ok(next > self.from)
     }
 }
 
@@ -317,7 +323,7 @@ mod tests {
     use super::super::fake_imapd::{FakeImapd, MailBox, Profile};
     use super::super::tests::worker_with;
     use super::super::{Job, Worker};
-    use crate::db::{Db, LogAction, LogOutcome, NewAccount};
+    use crate::db::{Db, InboxNotifications, LogAction, LogOutcome, NewAccount};
     use crate::mail::imap::Imap;
     use crate::providers::{Security, Server};
     use crate::role::Role;
@@ -440,6 +446,29 @@ mod tests {
                 .unwrap()
                 .unwrap();
         assert_eq!(s.db.rule_mark(inbox.id).unwrap(), Some((7, 2)));
+    }
+
+    #[test]
+    fn notifications_after_a_plain_imap_sync_do_not_need_condstore() {
+        let mut s = setup(Profile::BARE);
+        s.sync();
+        let inbox =
+            s.db.folder_by_role(s.account, Role::Inbox)
+                .unwrap()
+                .unwrap();
+        assert!(s.db.fingerprint(inbox.id).unwrap().is_none());
+        assert!(
+            !s.db.inbox_awaits_first_sync().unwrap(),
+            "a synced inbox without HIGHESTMODSEQ must not mute notifications on restart"
+        );
+        let mut notes = InboxNotifications::default();
+        assert!(notes.take_new(&s.db).unwrap().is_empty());
+        let uid = s.arrive(2, "Ana <ana@example.invalid>", "test delivery");
+        s.sync();
+        let fresh = notes.take_new(&s.db).unwrap();
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].target.uid, uid);
+        assert!(notes.take_new(&s.db).unwrap().is_empty());
     }
 
     #[test]

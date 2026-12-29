@@ -61,7 +61,9 @@ Read and write mail without getting in the way. No AI, no telemetry, no web engi
   0.7 is left out for now and planned to return in a later release (an
   invitation in a message still shows on a card, and Save .ics takes it to
   your calendar app).
-- **Notifications and tray mode**, both opt-in.
+- **[New-mail notifications and tray mode](docs/USAGE.md#new-mail-notifications-and-tray-mode).**
+  Notifications show the sender and subject by default. You can hide the
+  details, mute individual accounts or keep checking mail after closing the window.
 - **Safe connections.** Certificate pinning (exact certificate, server key or
   issuing CA) and an optional encrypted cache.
 - **English and European Portuguese**, following the Windows display language.
@@ -129,9 +131,10 @@ maintainer's Ed25519 signature, which is checked against a key built into the ap
 ## Privacy
 
 - No telemetry, no analytics, no ads, no crash reports. There is no Komorebi service.
-- Nothing is sent anywhere except to your own mail servers, a lookup of your domain's
-  settings only when you press Continue while adding an account, and the update check
-  to GitHub (see PRIVACY.md for each request).
+- Komorebi connects to your mail and contact servers. It can look up settings
+  when you add an account and check GitHub for updates. For a custom domain,
+  it can request an account icon from that domain. Turn off **Icons from mail
+  domains** in Settings → Privacy to stop those requests.
 - Passwords live in Windows Credential Manager. The mail cache is a local SQLite file
   in `%LOCALAPPDATA%\komorebi`, optionally encrypted.
 - Remote images and other remote content in mail are not loaded unless you allow it.

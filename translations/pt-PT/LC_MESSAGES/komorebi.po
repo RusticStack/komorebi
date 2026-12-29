@@ -2773,6 +2773,33 @@ msgstr "Separadores"
 msgid "Notifications for new mail"
 msgstr "Notificações de correio novo"
 
+msgid "Banner and sound"
+msgstr "Faixa e som"
+
+msgid "Test notification"
+msgstr "Testar notificação"
+
+msgid "Try a Windows notification without sending or receiving mail."
+msgstr "Teste uma notificação do Windows sem enviar nem receber correio."
+
+msgid "Turn on Notifications for new mail to run this test."
+msgstr "Ative Notificações de correio novo para fazer este teste."
+
+msgid "Right-click the tray icon and clear Pause notifications, then try again."
+msgstr "Clique com o botão direito do rato no ícone da área de notificação, desmarque Pausar notificações e tente de novo."
+
+msgid "Komorebi could not send the test to Windows. Restart Komorebi and try again."
+msgstr "O Komorebi não conseguiu enviar o teste para o Windows. Reinicie o Komorebi e tente de novo."
+
+msgid "Windows accepted the test. If the banner or sound is missing, check your Windows notification settings."
+msgstr "O Windows aceitou o teste. Se não vir a faixa ou não ouvir o som, verifique as definições de notificações do Windows."
+
+msgid "Komorebi notification test"
+msgstr "Teste de notificação do Komorebi"
+
+msgid "This is a test. No email was sent."
+msgstr "Este é um teste. Não foi enviada nenhuma mensagem."
+
 msgid "Windows shows a notification when new mail arrives while Komorebi is in the background. They are made on this computer; nothing is sent anywhere."
 msgstr "O Windows mostra uma notificação quando chega correio novo com o Komorebi em segundo plano. São criadas neste computador; nada é enviado para lado nenhum."
 
@@ -3848,6 +3875,9 @@ msgstr "Contas no Outlook"
 
 msgid "Signatures in Outlook"
 msgstr "Assinaturas no Outlook"
+
+msgid "Komorebi couldn't import {0}. Try again or untick the signatures to skip them."
+msgstr "O Komorebi não conseguiu importar {0}. Tente novamente ou desmarque as assinaturas para as ignorar."
 
 msgid "{n} picture from the web isn't imported."
 msgid_plural "{n} pictures from the web aren't imported."

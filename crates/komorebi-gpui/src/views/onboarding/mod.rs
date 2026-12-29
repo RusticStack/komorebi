@@ -614,6 +614,10 @@ impl OnboardingView {
             return true;
         }
         self.pending = false;
+        if self.step == Step::Import {
+            self.signatures_task = None;
+            self.error = None;
+        }
         match self.step {
             // From manual setup back to the provider (or the list).
             Step::SignIn
@@ -1333,6 +1337,7 @@ impl OnboardingView {
         if !self.import_ticked() || self.signatures_task.is_some() {
             return;
         }
+        self.error = None;
         let sigs: Vec<_> = self
             .import_signatures
             .iter()
@@ -1350,10 +1355,6 @@ impl OnboardingView {
             self.next_import(window, cx);
             return;
         }
-        // Saved once: a second Continue does not save them again.
-        for r in &mut self.import_signatures {
-            r.ticked = false;
-        }
         // Their picture files are read and decoded off the UI thread; then
         // they are saved, and the accounts' sign-ins start (an account's
         // defaults need them).
@@ -1367,7 +1368,25 @@ impl OnboardingView {
                 let _ = this.update(cx, |this, cx| {
                     this.signatures_task = None;
                     let saved = import::save_signatures(&this.db, read);
+                    // Keep unreadable or unsaved signatures selected for a
+                    // retry. A second Continue must not duplicate successes.
+                    let mut failed = Vec::new();
+                    for row in this.import_signatures.iter_mut().filter(|r| r.ticked) {
+                        if saved.iter().any(|(name, _)| *name == row.signature.name) {
+                            row.ticked = false;
+                        } else {
+                            failed.push(row.signature.name.clone());
+                        }
+                    }
                     this.imported.extend(saved);
+                    if !failed.is_empty() {
+                        this.error = Some(tr!(
+                            "Komorebi couldn't import {0}. Try again or untick the signatures to skip them.",
+                            failed.join(", ")
+                        ));
+                        cx.notify();
+                        return;
+                    }
                     this.next_import(window, cx);
                 });
             });
@@ -1862,6 +1881,7 @@ impl OnboardingView {
                 );
             }
         }
+        let importing = self.signatures_task.is_some();
         if !self.import_accounts.is_empty() {
             let rows = self.import_accounts.iter().enumerate().map(|(ix, r)| {
                 let a = &r.account;
@@ -1890,7 +1910,7 @@ impl OnboardingView {
                     a.email.clone(),
                     lines,
                     r.ticked,
-                    r.exists,
+                    r.exists || importing,
                     move |on, _, cx| {
                         let _ = weak.update(cx, |v, cx| v.tick_account(ix, on, cx));
                     },
@@ -1940,7 +1960,7 @@ impl OnboardingView {
                     s.name.clone(),
                     lines,
                     r.ticked,
-                    false,
+                    importing,
                     move |on, _, cx| {
                         let _ = weak.update(cx, |v, cx| v.tick_signature(ix, on, cx));
                     },
@@ -1989,7 +2009,7 @@ impl OnboardingView {
                     Button::new("onboarding-import-continue")
                         .label(tr!("Continue"))
                         .variant(Variant::Primary)
-                        .disabled(!self.import_ticked())
+                        .disabled(importing || !self.import_ticked())
                         .on_click(
                             cx.listener(|this, _, window, cx| this.continue_import(window, cx)),
                         )

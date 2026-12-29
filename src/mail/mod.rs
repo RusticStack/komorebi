@@ -1877,7 +1877,7 @@ fn sync_folder(
     full: bool,
     ramp: &mut usize,
 ) -> Result<FolderSync> {
-    let sel = imap.select(&f.name)?;
+    let mut sel = imap.select(&f.name)?;
     if db.set_uidvalidity(f.id, sel.uidvalidity)? {
         folder_changed(notify, f);
     }
@@ -1887,21 +1887,37 @@ fn sync_folder(
         Some(st) if !full => sync_delta(imap, db, f, pending, &sel, st, &mut stats, &mut rules)?,
         _ => None,
     };
-    let hid_pending = match delta {
+    let (hid_pending, mut changed) = match delta {
         Some(d) => {
             stats.delta = true;
-            if d.changed {
-                folder_changed(notify, f);
-            }
-            d.hid_pending
+            (d.hid_pending, d.changed)
         }
-        None => sync_full(
-            imap, db, f, notify, pending, &sel, ramp, &mut stats, &mut rules,
-        )?,
+        None => {
+            let pending = sync_full(
+                imap, db, f, notify, pending, &sel, ramp, &mut stats, &mut rules,
+            )?;
+            (pending, f.role == Role::Inbox && stats.new > 0)
+        }
     };
+    if f.role == Role::Inbox && sel.uid_next == 0 {
+        // Without UIDNEXT, only a successful download can establish where
+        // new mail starts. Never arm notifications midway through backfill.
+        sel.uid_next = db.next_cached_uid(f.id)?;
+        if rules.is_none() {
+            db.set_rule_mark(f.id, sel.uidvalidity, sel.uid_next)?;
+        }
+    }
     if let Some(r) = rules {
         stats.moved_into = r.moved_into.iter().cloned().collect();
-        r.finish(db, f, &sel);
+        changed |= r.finish(db, f, &sel)?;
+    } else if f.role == Role::Inbox {
+        // Seed the UI's baseline even when the first sync found no mail.
+        changed = true;
+    }
+    // Publish the last change after advancing the inbox watermark. An IDLE
+    // sync of just this folder may have no further events to wake the UI.
+    if changed {
+        folder_changed(notify, f);
     }
     if let Some(st) = st
         && !hid_pending
@@ -2008,14 +2024,19 @@ fn sync_full(
                 total,
             });
         }
-        folder_changed(notify, f);
+        let defer_last = rest.is_empty() && f.role == Role::Inbox;
+        if !defer_last {
+            folder_changed(notify, f);
+        }
         if let Some(r) = rules.as_mut() {
             let back = r.act(imap, f, sel.uidvalidity, Some(&mut remote));
             r.flush_log(db);
             if !back.is_empty() {
                 db.insert_headers(f.account_id, f.id, &back)?;
                 stats.new += back.len();
-                folder_changed(notify, f);
+                if !defer_last {
+                    folder_changed(notify, f);
+                }
             }
         }
     }
@@ -2843,6 +2864,70 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_first_inbox_sync_tells_the_ui_to_start_watching() {
+        let mut script = login_steps(PLAIN_CAPS);
+        script.extend([
+            Step::Expect(r#"a3 SELECT "INBOX""#),
+            Step::Send(select_reply(0, 1)),
+        ]);
+        script.extend(logout_steps("a4 LOGOUT"));
+        let server = FakeServer::start(script);
+        let mut imap = Imap::connect_plain(server.addr, "user", "pass").unwrap();
+        let mut db = Db::in_memory().unwrap();
+        let inbox = setup(&mut db, 7, &[]);
+        let (worker, events) = worker_with(&db, None);
+        sync_folder_notify(&mut imap, &mut db, &inbox, &worker.notify).unwrap();
+        assert_eq!(db.rule_mark(inbox.id).unwrap(), Some((7, 1)));
+        assert!(events.lock().unwrap().iter().any(|e| {
+            matches!(e, Event::FolderChanged { folder_id: Some(id) } if *id == inbox.id)
+        }));
+        imap.logout();
+        server.finish();
+    }
+
+    #[test]
+    fn a_server_omitting_uidnext_arms_notifications_after_its_first_download() {
+        let mut script = login_steps(PLAIN_CAPS);
+        for uid in 1..=2 {
+            let select = leak(format!(
+                "* {uid} EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n{{tag}} OK SELECT completed\r\n"
+            ));
+            let flags = (1..=uid)
+                .map(|n| format!("* {n} FETCH (UID {n} FLAGS ())\r\n"))
+                .collect::<String>();
+            let reply = header_fetch(uid, uid, "", "Subject: Test\r\n\r\n") + "{tag} OK done\r\n";
+            let tag = uid * 3;
+            script.extend([
+                Step::Expect(leak(format!(r#"a{tag} SELECT "INBOX""#))),
+                Step::Send(select),
+                Step::Expect(leak(format!("a{} UID FETCH 1:* (UID FLAGS)", tag + 1))),
+                Step::Send(leak(flags + "{tag} OK done\r\n")),
+                Step::Expect(leak(format!("a{} UID FETCH {uid} (UID FLAGS", tag + 2))),
+                Step::Send(leak(reply)),
+            ]);
+        }
+        script.extend(logout_steps("a9 LOGOUT"));
+        let server = FakeServer::start(script);
+        let mut imap = Imap::connect_plain(server.addr, "user", "pass").unwrap();
+        let mut db = Db::in_memory().unwrap();
+        let inbox = setup(&mut db, 7, &[]);
+        // Earlier versions stored zero for a missing UIDNEXT.
+        db.set_rule_mark(inbox.id, 7, 0).unwrap();
+        assert!(db.inbox_awaits_first_sync().unwrap());
+        let mut notes = db::InboxNotifications::default();
+        assert!(notes.take_new(&db).unwrap().is_empty());
+        sync_folder_once(&mut imap, &mut db, &inbox).unwrap();
+        assert_eq!(db.rule_mark(inbox.id).unwrap(), Some((7, 2)));
+        assert!(notes.take_new(&db).unwrap().is_empty());
+        sync_folder_once(&mut imap, &mut db, &inbox).unwrap();
+        let arrivals = notes.take_new(&db).unwrap();
+        assert_eq!(arrivals.len(), 1);
+        assert_eq!(arrivals[0].target.uid, 2);
+        imap.logout();
+        server.finish();
+    }
+
+    #[test]
     fn deleted_messages_are_hidden_until_unflagged() {
         let reply = header_fetch(2, 2, "", "Subject: back\r\n\r\n") + "{tag} OK done\r\n";
         let mut script = login_steps(PLAIN_CAPS);
@@ -3152,6 +3237,9 @@ MIME-Version: 1.0
         let (tx, rx) = channel();
         let mut db = Db::in_memory().unwrap();
         let f = setup(&mut db, 7, &[1]);
+        // This is an unchanged inbox, already at SELECT_OK's UIDNEXT.
+        // A first selection would publish the new notification baseline.
+        db.set_rule_mark(f.id, 7, 12).unwrap();
         tx.send(Job::SyncFolder {
             id: f.id,
             full: true,
@@ -4598,10 +4686,11 @@ MIME-Version: 1.0
             .iter()
             .find(|l| l.contains("Subject: Hi"))
             .expect("APPEND literal");
-        // DATA ends with the CRLF that opens the <CRLF>.<CRLF> terminator.
+        // A message ending in CRLF already has the line break before the
+        // terminating dot. The fake server strips only the dot line.
         assert_eq!(
-            Some(copy.as_str()),
-            data.strip_suffix("\r\n"),
+            copy.as_str(),
+            data,
             "the Sent copy is the SMTP DATA, byte for byte"
         );
         assert!(

@@ -4,7 +4,8 @@
 //! approximated by three separable box passes (each pass a running sum, so
 //! its cost does not grow with the radius), with the edges clamped.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use image::{DynamicImage, GenericImageView as _, RgbaImage, imageops::FilterType};
 
@@ -80,14 +81,43 @@ pub fn cap_to(image: DynamicImage, (cw, ch): (u32, u32)) -> RgbaImage {
 /// Keeps `image` as a PNG at `target` (written beside it, then moved in
 /// place, so a crash never leaves half a picture).
 pub fn store(image: &RgbaImage, target: &Path) -> Result<(), Refusal> {
+    stage(image, target)?.keep()
+}
+
+/// A choice in progress. Discard its temporary file on failure or cancellation.
+pub(crate) struct StagedPicture {
+    part: PathBuf,
+    target: PathBuf,
+}
+
+impl Drop for StagedPicture {
+    fn drop(&mut self) {
+        std::fs::remove_file(&self.part).ok();
+    }
+}
+
+impl StagedPicture {
+    /// Only the current choice may replace the kept picture.
+    pub(crate) fn keep(self) -> Result<(), Refusal> {
+        std::fs::rename(&self.part, &self.target).map_err(|_| Refusal::Unreadable)
+    }
+}
+
+/// A cancelled encoder may still be running when the next one starts.
+pub(crate) fn stage(image: &RgbaImage, target: &Path) -> Result<StagedPicture, Refusal> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir).map_err(|_| Refusal::Unreadable)?;
     }
-    let part = target.with_extension("part");
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let staged = StagedPicture {
+        part: target.with_extension(format!("{}.{id}.part", std::process::id())),
+        target: target.to_owned(),
+    };
     image
-        .save_with_format(&part, image::ImageFormat::Png)
+        .save_with_format(&staged.part, image::ImageFormat::Png)
         .map_err(|_| Refusal::Unreadable)?;
-    std::fs::rename(&part, target).map_err(|_| Refusal::Unreadable)
+    Ok(staged)
 }
 
 /// Darkens toward black by `dim` (0 to 1).
@@ -397,7 +427,17 @@ mod tests {
         let kept = dir.join("kept").join("background.png");
         store(&img, &kept).unwrap();
         assert_eq!(load(&kept, (4000, 4000)).unwrap(), img);
-        assert!(!kept.with_extension("part").exists());
+        let first = stage(&img, &kept).unwrap();
+        let second = stage(&solid(1, 1, [1, 2, 3, 255]), &kept).unwrap();
+        assert_ne!(first.part, second.part);
+        assert_eq!(load(&kept, (4000, 4000)).unwrap(), img);
+        second.keep().unwrap();
+        drop(first);
+        assert_eq!(load(&kept, (4000, 4000)).unwrap().dimensions(), (1, 1));
+        assert_eq!(
+            std::fs::read_dir(kept.parent().unwrap()).unwrap().count(),
+            1
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

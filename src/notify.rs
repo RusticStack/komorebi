@@ -3,7 +3,7 @@
 //! The app feeds [`Notifier::decide`] the messages a sync just stored as new
 //! and the user's settings; it returns what (if anything) to show. The result
 //! is structured, not English: the UI layer renders it through `Tr`.
-//! Message ids are remembered (ids only) so a message never notifies twice.
+//! Only message identifiers are remembered, so a message never notifies twice.
 
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
@@ -18,11 +18,11 @@ pub enum Content {
     Generic,
 }
 
-/// One newly arrived message, as reported by a sync.
+/// One inbox's unread arrivals. Only the newest header is needed for display.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NewMessage {
-    pub account_id: i64,
-    pub message_id: i64,
+pub struct Arrivals {
+    pub count: usize,
+    pub target: Target,
     pub sender: String,
     pub subject: String,
 }
@@ -36,11 +36,15 @@ pub struct Settings {
     pub enabled_accounts: HashSet<i64>,
 }
 
-/// Where a click on the toast should go.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Where a click on the toast should go. SQLite can reuse a deleted row's
+/// id, so also identify the message in its IMAP mailbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Target {
     pub account_id: i64,
     pub message_id: i64,
+    pub folder_id: i64,
+    pub uidvalidity: u32,
+    pub uid: u32,
 }
 
 /// What to show. The UI layer turns this into translated text.
@@ -63,8 +67,8 @@ const SEEN_CAP: usize = 4096;
 /// Dedupe memory plus the decision function.
 #[derive(Default)]
 pub struct Notifier {
-    seen: HashSet<(i64, i64)>,
-    order: VecDeque<(i64, i64)>,
+    seen: HashSet<Target>,
+    order: VecDeque<Target>,
 }
 
 impl Notifier {
@@ -77,26 +81,24 @@ impl Notifier {
     /// a paused or focused window must not replay them on resume.
     pub fn decide(
         &mut self,
-        events: &[NewMessage],
+        events: &[Arrivals],
         settings: &Settings,
         window_focused: bool,
     ) -> Option<Toast> {
-        let mut fresh: Vec<&NewMessage> = Vec::new();
+        let mut count = 0usize;
+        let mut newest = None;
         for e in events {
-            if self.remember((e.account_id, e.message_id)) {
-                fresh.push(e);
+            if self.remember(e.target) && settings.enabled_accounts.contains(&e.target.account_id) {
+                count = count.saturating_add(e.count);
+                newest = Some(e);
             }
         }
         if settings.paused || window_focused {
             return None;
         }
-        fresh.retain(|e| settings.enabled_accounts.contains(&e.account_id));
-        let newest = *fresh.last()?;
-        let target = Target {
-            account_id: newest.account_id,
-            message_id: newest.message_id,
-        };
-        Some(match (fresh.len(), settings.content) {
+        let newest = newest?;
+        let target = newest.target;
+        Some(match (count, settings.content) {
             (1, Content::SenderSubject) => Toast::Message {
                 sender: newest.sender.clone(),
                 subject: newest.subject.clone(),
@@ -107,13 +109,19 @@ impl Notifier {
         })
     }
 
-    /// Forgets everything (an account was removed or the cache reset).
+    /// A replacement account can reuse all of the old account's identifiers.
+    pub fn forget_account(&mut self, account: i64) {
+        self.seen.retain(|t| t.account_id != account);
+        self.order.retain(|t| t.account_id != account);
+    }
+
+    /// Forgets everything when the cache is reset.
     pub fn clear(&mut self) {
         self.seen.clear();
         self.order.clear();
     }
 
-    fn remember(&mut self, key: (i64, i64)) -> bool {
+    fn remember(&mut self, key: Target) -> bool {
         if !self.seen.insert(key) {
             return false;
         }
@@ -148,10 +156,10 @@ pub fn run_command(exe: &Path) -> String {
 mod tests {
     use super::*;
 
-    fn msg(a: i64, m: i64) -> NewMessage {
-        NewMessage {
-            account_id: a,
-            message_id: m,
+    fn msg(a: i64, m: i64) -> Arrivals {
+        Arrivals {
+            count: 1,
+            target: tgt(a, m),
             sender: "Ana".into(),
             subject: "Hi".into(),
         }
@@ -166,6 +174,9 @@ mod tests {
         Target {
             account_id: a,
             message_id: m,
+            folder_id: 1,
+            uidvalidity: 7,
+            uid: m as u32,
         }
     }
 
