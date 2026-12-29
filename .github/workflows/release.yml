@@ -43,7 +43,7 @@ jobs:
       contents: write
       actions: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust (1.95.0, pinned in rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@master
@@ -118,7 +118,7 @@ jobs:
       # signs this first, because the installer wraps the exe.
       - name: Upload the unsigned exe
         id: upload-exe
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: unsigned-exe
           path: target/release/komorebi.exe
@@ -162,7 +162,7 @@ jobs:
 
       - name: Upload the unsigned installer
         id: upload-installer
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: unsigned-installer
           path: dist/komorebi-${{ steps.version.outputs.version }}-setup.exe
@@ -231,7 +231,7 @@ jobs:
           Set-Content -Encoding utf8 (Join-Path $env:RUNNER_TEMP 'notes.md') $m.Groups[1].Value.Trim()
 
       - name: Keep the packages
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: komorebi-${{ steps.version.outputs.version }}
           path: |
