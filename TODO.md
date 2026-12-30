@@ -7,20 +7,26 @@ and the gaps we know about.
 
 ## Product budgets
 
-Promises for Komorebi 1.0, the GPUI app (see `docs/PERF.md` section 0 for what
-is measured and the method):
+GPUI app targets (see `docs/PERF.md` section 0 for the measurement method):
 
 - Launch to window under 200 ms; cached message list under 600 ms.
-- Release binary under 21.5 MB (21,500,000 bytes) for komorebi.exe, the
-  1.0 release exe. The last release build measured 22,387,712 bytes, over the
-  ceiling (docs/PERF.md section 0, docs/GPUI-MIGRATION.md); the size cut is
-  the optimization pass after the cut-over (CI enforces the ceiling with
-  `cargo xtask size`).
+- CI checks that `komorebi.exe` is at most 21,500,000 bytes with
+  `cargo xtask size`. The [1.1.2 portable build](https://github.com/RusticStack/komorebi/releases/tag/v1.1.2)
+  contains a 19,616,256-byte executable.
 - Memory: no promise. The GPUI app holds more memory at idle than the 0.7
   Slint app (about 9 to 11 MB private there); that is accepted for 1.0 and
   optimizing it is 1.1 work.
 
 ## Open
+
+### Date and time libraries
+
+- [ ] Replace Chrono for mail dates and calendar calculations. Cover time
+      zones, daylight saving transitions and recurring appointments. Check
+      `cargo tree --workspace -i chrono` when upgrading IMAP and GPUI. Both
+      also depend on Chrono. Remove the maintenance notice exception in
+      `deny.toml` when [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html)
+      no longer applies.
 
 ### Self-update from GitHub releases
 
@@ -34,8 +40,6 @@ is measured and the method):
       `/RESTARTAPPLICATIONS`; an app older than this change passes that
       switch too), that it is not elevated after an all-users install,
       and that the "close it first" text appears for a manual install.
-- [ ] Measure the release exe size with `ed25519-compact` and `sha2`
-      (limit 20.5 MB).
 
 ### Installer and release
 
@@ -97,8 +101,8 @@ is measured and the method):
 
 ### Windows 11 look
 
-- Not planned: Mica. The software renderer draws opaque pixels, so Mica is
-  not used, for performance; the solid fallback WinUI itself uses is shown.
+- [ ] Check the optional Mica and Acrylic backgrounds and their solid
+      fallback on supported and unsupported Windows builds.
 - [ ] Check by hand on Windows that the tray menu and the system menu turn
       dark with the app (uxtheme ordinals 135/136; snapshots draw no native
       menu) and that moving the Text size slider resizes the text at once.
@@ -139,15 +143,11 @@ plain on purpose. Left:
 - [ ] Start a fresh cache leaves the old accounts' passwords in Credential
       Manager (as a damaged cache does) until an account takes their place.
 
-### Calendar (back in 1.1.0)
+### Calendar
 
-Komorebi 1.0 has no calendar UI (owner decision, 2026-11-06): no calendar views,
-event editor, CalDAV sync or event reminders, and nothing to add an invitation
-to. The calendar returns in 1.1.0. The library keeps all of its code
-(`src/cal/`, `src/dav/caldav`, the calendar tables in the cache, `invite::record`
-and their tests), compiling and tested; the Slint app that used it is deleted.
-Never delete that code. The 0.7 calendar items that were open here are gone
-with the old UI; the 1.1.0 view starts from the library.
+The GPUI app has no calendar views, event editor, CalDAV sync or reminders.
+Keep the calendar library (`src/cal/`, `src/dav/caldav`, the calendar
+tables in the cache, `invite::record` and their tests) compiling and tested.
 
 ## Deferred on purpose
 
@@ -247,11 +247,13 @@ only.
      once, and a flag change made meanwhile reaches the server later.
    - Narrator reads the folder pane, the list, the reader and the composer.
 5. Notifications and tray
-   - With the window in the background, new mail shows one Windows
-     notification; clicking it brings the window back and opens that
-     message.
-   - No notification while the window is focused, when paused, or under
-     Focus Assist.
+   - In an isolated Windows session with synthetic mail, check one banner
+     and one permitted sound with the window behind another window,
+     minimized, closed to the tray and started hidden. Click to restore
+     the window and open the correct message. Repeat after Explorer restarts.
+   - Check the global and per-account switches, Pause notifications, a
+     focused window and Windows Do not disturb. Suppressed mail stays quiet
+     when these settings change.
    - Tray icon: left click opens; the menu has Open, Check mail and Pause.
    - Close with "Keep running in the notification area" on: the window
      hides and the app keeps checking.
@@ -266,9 +268,10 @@ only.
 - Not yet validated against real Purelymail or Postale.io accounts beyond
   the maintainer's own testing, nor against real self-hosted servers; see
   "Providers and servers".
-- The local mail cache is plaintext.
-- Release 0.4.1 is published; the installer is not code-signed with a
-  certificate (updates are verified with an Ed25519 signature instead).
+- The mail cache is plaintext unless encryption is enabled. Attachment
+  copies and the background image stay outside the encrypted database.
+- The installer awaits an Authenticode certificate. Updates are verified
+  with an Ed25519 signature.
 - Dovecot-style servers that keep a selected folder do not report later
   deliveries on that session. Komorebi handles it by re-selecting before an
   action on a UID at or above the folder's UIDNEXT, and by running its

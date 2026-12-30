@@ -55,7 +55,7 @@ zune-core = "=0.5.3"
 zune-jpeg = "=0.5.15"
 # Link checks parse URLs as browsers do (host in xn-- form, numeric IPs).
 # Already linked through lettre; pinned to the locked version.
-url = "=2.5.8"
+url = "=2.5.9"
 # The sender notice shows an xn-- domain in its Unicode form. Already linked
 # through url; pinned to the locked version.
 idna = "=1.1.0"

@@ -23,7 +23,10 @@ use super::{Setting, SettingsEvent, SettingsView};
 use crate::icons::Icon;
 use crate::theme::settings as geo;
 use crate::theme::{ActiveTokens as _, TextStyled as _, radius, space};
+use crate::tray::NotificationCheck;
 use crate::views::composer::text::words;
+use crate::widgets::button::{Button, Variant};
+use crate::widgets::notice::{self, Notice};
 use crate::widgets::select::Dropdown;
 use crate::widgets::toggle::Toggle;
 
@@ -152,6 +155,9 @@ impl SettingsView {
             Setting::AccountNotify { .. } => return,
         };
         if self.save(key, &value, cx) {
+            if matches!(setting, Setting::Notify(_)) {
+                self.notification_check = None;
+            }
             cx.emit(SettingsEvent::Changed(setting));
         }
     }
@@ -419,6 +425,43 @@ impl SettingsView {
             cx,
             |this, on, cx| this.set_setting(Setting::NotifyDetail(on), cx),
         );
+        let mut notification_test = Card::new("settings-banner", tr!("Banner and sound"))
+            .icon(Icon::Info)
+            .note(tr!(
+                "Try a Windows notification without sending or receiving mail."
+            ))
+            .control(
+                Button::new("settings-test-notification")
+                    .label(tr!("Test notification"))
+                    .variant(Variant::OnInset)
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::TestNotification))),
+            );
+        if let Some(result) = self.notification_check {
+            let (kind, message) = match result {
+                NotificationCheck::Off => (
+                    notice::Kind::Info,
+                    tr!("Turn on Notifications for new mail to run this test."),
+                ),
+                NotificationCheck::Paused => (
+                    notice::Kind::Info,
+                    tr!("Right-click the tray icon and clear Pause notifications, then try again."),
+                ),
+                NotificationCheck::Unavailable => (
+                    notice::Kind::Warning,
+                    tr!(
+                        "Komorebi could not send the test to Windows. Restart Komorebi and try again."
+                    ),
+                ),
+                NotificationCheck::Accepted => (
+                    notice::Kind::Info,
+                    tr!(
+                        "Windows accepted the test. If the banner or sound is missing, check your Windows notification settings."
+                    ),
+                ),
+            };
+            notification_test =
+                notification_test.below(Notice::new("settings-test-result", kind, message));
+        }
         let tray = self.toggle_card(
             "settings-tray",
             tr!("Keep running in the notification area"),
@@ -472,6 +515,13 @@ impl SettingsView {
             .child(flash)
             .child(notify.icon(Icon::Alert))
             .child(detail.icon(Icon::Eye))
+            .child(
+                div()
+                    .id("settings-notification-check")
+                    .anchor_scroll(Some(self.notification_anchor.clone()))
+                    .flex_none()
+                    .child(notification_test),
+            )
             .child(group_head(tr!("Startup"), cx))
             .child(tray.icon(Icon::ToTray))
             .child(autostart.icon(Icon::Power))

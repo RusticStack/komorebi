@@ -2,7 +2,7 @@
 //! while the app still runs (if one can't be deleted, nothing else is
 //! touched); the files go after the window closes, once the cache is no
 //! longer open: the cache (with its `-wal` and `-shm`), the drafts and
-//! opened-attachment folders, `crash.log` and `crash.seen`, the diagnostics log
+//! opened-attachment folders, the background picture, `crash.log` and `crash.seen`, the diagnostics log
 //! files (and their `logs` folder once empty) and any damaged caches set aside. Then the data folder itself
 //! (`%LOCALAPPDATA%\komorebi`), if nothing else is left in it. Mail on the
 //! server is never touched.
@@ -56,6 +56,22 @@ fn data_paths(db_path: &Path) -> Vec<PathBuf> {
         crash_seen_path(&crash_log),
         crash_log,
     ];
+    // The chosen picture and any interrupted encodes belong to this cache.
+    // Keep unrelated files in the appearance directory.
+    if let Ok(entries) = std::fs::read_dir(crate::backdrop::dir(db_path)) {
+        paths.extend(entries.flatten().filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            let staged = name
+                .strip_prefix("background.")
+                .and_then(|s| s.strip_suffix(".part"))
+                .and_then(|s| s.split_once('.'))
+                .is_some_and(|(pid, id)| pid.parse::<u32>().is_ok() && id.parse::<u64>().is_ok());
+            ((name == crate::backdrop::FILE || name == "background.part" || staged)
+                && entry.file_type().is_ok_and(|t| t.is_file()))
+            .then(|| entry.path())
+        }));
+    }
     // The diagnostics log and its rotated copies, not the rest of `logs`.
     let log = komorebi::diag::log_path(db_path);
     if let (Some(dir), Some(name)) = (log.parent(), log.file_name()) {
@@ -120,6 +136,7 @@ pub fn remove_files_within(db_path: &Path, grace: Duration) -> Vec<PathBuf> {
     if let Some(logs) = komorebi::diag::log_path(db_path).parent() {
         std::fs::remove_dir(logs).ok();
     }
+    std::fs::remove_dir(crate::backdrop::dir(db_path)).ok();
     let dir = folder(db_path);
     if left.is_empty() && dir.file_name().is_some_and(|n| n == "komorebi") {
         // Fails, harmlessly, while anything else is in the folder.
@@ -169,6 +186,9 @@ mod tests {
             "cache.sqlite3-shm",
             "cache.drafts/1/report.pdf",
             "cache.open/4f2a/photo.jpg",
+            "cache.appearance/background.png",
+            "cache.appearance/background.part",
+            "cache.appearance/background.123.4.part",
             "crash.log",
             "crash.seen",
             "logs/komorebi.log",
@@ -191,6 +211,20 @@ mod tests {
         assert!(!tmp.0.exists(), "the empty data folder goes too");
         // Nothing left to remove is not an error.
         assert!(remove_files_within(&db, Duration::ZERO).is_empty());
+    }
+
+    #[test]
+    fn a_picture_cleanup_leaves_other_files_in_the_appearance_folder() {
+        let tmp = TempDir::new("other-picture");
+        let db = fill(&tmp.0);
+        let dir = crate::backdrop::dir(&db);
+        fs::write(dir.join("background.notes.part"), b"keep").unwrap();
+        assert!(remove_files_within(&db, Duration::ZERO).is_empty());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(
+            fs::read(dir.join("background.notes.part")).unwrap(),
+            b"keep"
+        );
     }
 
     /// Ports `leaves_other_files_and_their_folder`.

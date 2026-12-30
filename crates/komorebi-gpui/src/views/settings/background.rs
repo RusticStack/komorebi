@@ -235,7 +235,7 @@ impl SettingsView {
         .detach();
     }
 
-    /// Takes the picture at `path` (decoded and stored off the UI thread).
+    /// Takes the picture at `path` (decoded and staged off the UI thread).
     pub fn take_picture(
         &mut self,
         path: std::path::PathBuf,
@@ -248,41 +248,50 @@ impl SettingsView {
         };
         let target = backdrop::picture(&db_file);
         let window_handle = window.window_handle();
-        let stored = cx.background_executor().spawn(async move {
+        let staged = cx.background_executor().spawn(async move {
             let img = pixels::load(&path, cap)?;
-            pixels::store(&img, &target)
+            pixels::stage(&img, &target)
         });
-        cx.spawn(async move |this, cx| {
-            let result = stored.await;
+        // A later choice, Remove or Reset drops this task. Only the rename
+        // and the setting change run together on the UI thread.
+        self.picture_task = Some(cx.spawn(async move |this, cx| {
+            let result = staged.await;
             let _ = cx.update_window(window_handle, |_, window, cx| {
-                let _ = this.update(cx, |this, cx| match result {
-                    Ok(()) => {
-                        this.theme_note = None;
-                        backdrop::invalidate(cx);
-                        let mut bg = this.appearance(cx).background;
-                        bg.picture = true;
-                        this.set_background(bg, true, window, cx);
-                    }
-                    Err(e) => {
-                        this.theme_note = Some(match e {
-                            pixels::Refusal::TooLarge => tr!("That picture is too large."),
-                            pixels::Refusal::Unreadable => {
-                                tr!("That file isn't a PNG, JPEG or WebP picture.")
-                            }
-                        });
-                        cx.notify();
+                let _ = this.update(cx, |this, cx| {
+                    this.picture_task = None;
+                    match result.and_then(pixels::StagedPicture::keep) {
+                        Ok(()) => {
+                            this.theme_note = None;
+                            backdrop::invalidate(cx);
+                            let mut bg = this.appearance(cx).background;
+                            bg.picture = true;
+                            this.set_background(bg, true, window, cx);
+                        }
+                        Err(e) => {
+                            this.theme_note = Some(match e {
+                                pixels::Refusal::TooLarge => tr!("That picture is too large."),
+                                pixels::Refusal::Unreadable => {
+                                    tr!("That file isn't a PNG, JPEG or WebP picture.")
+                                }
+                            });
+                            cx.notify();
+                        }
                     }
                 });
             });
-        })
-        .detach();
+        }));
+    }
+
+    fn discard_picture(&mut self) {
+        self.picture_task = None;
+        if let Some(f) = self.db.file() {
+            std::fs::remove_file(backdrop::picture(&f)).ok();
+        }
     }
 
     /// Remove picture: the picture is deleted from the data folder.
     pub fn remove_picture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(f) = self.db.file() {
-            std::fs::remove_file(backdrop::picture(&f)).ok();
-        }
+        self.discard_picture();
         let mut bg = self.appearance(cx).background;
         bg.picture = false;
         self.set_background(bg, true, window, cx);
@@ -290,9 +299,7 @@ impl SettingsView {
 
     /// Reset appearance: the default look, with no picture or material.
     pub fn reset_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(f) = self.db.file() {
-            std::fs::remove_file(backdrop::picture(&f)).ok();
-        }
+        self.discard_picture();
         let prev = self.appearance(cx).background;
         let a = Appearance::default();
         crate::theme::set_appearance(a.clone(), cx);

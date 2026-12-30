@@ -275,6 +275,14 @@ msgstr ""
 msgid "Open Komorebi to read them."
 msgstr ""
 
+#: crates/komorebi-gpui/src/tray.rs
+msgid "Komorebi notification test"
+msgstr ""
+
+#: crates/komorebi-gpui/src/tray.rs
+msgid "This is a test. No email was sent."
+msgstr ""
+
 #: crates/komorebi-gpui/src/views/composer/text.rs crates/komorebi-gpui/src/views/contacts/text.rs
 msgid "New message"
 msgstr ""
@@ -1975,6 +1983,10 @@ msgstr ""
 
 #: crates/komorebi-gpui/src/views/onboarding/mod.rs
 msgid "You're offline, so we can't look up settings. Enter them below."
+msgstr ""
+
+#: crates/komorebi-gpui/src/views/onboarding/mod.rs
+msgid "Komorebi couldn't import {0}. Try again or untick the signatures to skip them."
 msgstr ""
 
 #: crates/komorebi-gpui/src/views/onboarding/mod.rs crates/komorebi-gpui/src/views/settings/general.rs
@@ -3920,6 +3932,34 @@ msgstr ""
 
 #: crates/komorebi-gpui/src/views/settings/general.rs
 msgid "Off: a notification only says New mail, which is safer on a shared screen or the lock screen."
+msgstr ""
+
+#: crates/komorebi-gpui/src/views/settings/general.rs
+msgid "Banner and sound"
+msgstr ""
+
+#: crates/komorebi-gpui/src/views/settings/general.rs
+msgid "Try a Windows notification without sending or receiving mail."
+msgstr ""
+
+#: crates/komorebi-gpui/src/views/settings/general.rs
+msgid "Test notification"
+msgstr ""
+
+#: crates/komorebi-gpui/src/views/settings/general.rs
+msgid "Turn on Notifications for new mail to run this test."
+msgstr ""
+
+#: crates/komorebi-gpui/src/views/settings/general.rs
+msgid "Right-click the tray icon and clear Pause notifications, then try again."
+msgstr ""
+
+#: crates/komorebi-gpui/src/views/settings/general.rs
+msgid "Komorebi could not send the test to Windows. Restart Komorebi and try again."
+msgstr ""
+
+#: crates/komorebi-gpui/src/views/settings/general.rs
+msgid "Windows accepted the test. If the banner or sound is missing, check your Windows notification settings."
 msgstr ""
 
 #: crates/komorebi-gpui/src/views/settings/general.rs

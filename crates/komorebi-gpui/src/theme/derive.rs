@@ -130,8 +130,8 @@ pub fn derive_all(c: &ColorSet) -> ColorSet {
     out
 }
 
-/// `fg` moved towards black or white (the side with more room) the least
-/// that gives `need` against every one of `grounds`.
+/// Move `fg` towards black or white until it passes on every ground.
+/// If the grounds conflict, keep the best minimum contrast found.
 pub fn raise(fg: Rgb, grounds: &[Rgb], need: f32) -> Rgb {
     let worst = |c: Rgb| {
         grounds
@@ -139,24 +139,28 @@ pub fn raise(fg: Rgb, grounds: &[Rgb], need: f32) -> Rgb {
             .map(|g| contrast(c, *g))
             .fold(f32::INFINITY, f32::min)
     };
-    if worst(fg) >= need {
+    let mut best = fg;
+    let mut score = worst(fg);
+    if score >= need {
         return fg;
     }
-    let to_black = worst(Rgb::BLACK);
-    let to_white = worst(Rgb::WHITE);
-    let target = if to_black >= to_white {
-        Rgb::BLACK
-    } else {
-        Rgb::WHITE
-    };
-    // 100 steps of 1 percent: the least move that passes.
-    for step in 1..=100 {
-        let c = fg.mix(target, step as f32 / 100.);
-        if worst(c) >= need {
-            return c;
+    // Both endpoints can fail with mixed light and dark grounds. Search
+    // both ways in steps of at most one level per 8-bit channel.
+    for step in 1..=u8::MAX {
+        let amount = f32::from(step) / f32::from(u8::MAX);
+        for target in [Rgb::BLACK, Rgb::WHITE] {
+            let c = fg.mix(target, amount);
+            let ratio = worst(c);
+            if ratio >= need {
+                return c;
+            }
+            if ratio > score {
+                best = c;
+                score = ratio;
+            }
         }
     }
-    target
+    best
 }
 
 /// One legibility pair the editor checks.
@@ -291,8 +295,7 @@ mod tests {
     fn accent_and_background_alone_derive_a_coherent_theme() {
         for scheme in [Scheme::Light, Scheme::Dark] {
             let base = Preset::Komorebi.colors(scheme);
-            // A background of the variant's own lightness (a dark one under
-            // light panes and text cannot pass with any one text colour).
+            // A background of the variant's own lightness.
             let pairs = match scheme {
                 Scheme::Light => [
                     (0x8A3FFC, 0xF2EEF8),
@@ -348,6 +351,29 @@ mod tests {
         assert_ne!(kept.get(TokenId::Wash), c.get(TokenId::Wash));
         let free = rederive(&c, TokenId::Paper, &[]);
         assert_ne!(free.get(TokenId::Ink3), Rgb(0x404040));
+    }
+
+    #[test]
+    fn fix_contrast_finds_text_between_light_and_dark_grounds() {
+        let mut c = Preset::Komorebi.colors(Scheme::Light);
+        c.set(TokenId::Canvas, Rgb::BLACK);
+        c.set(TokenId::Paper, Rgb::WHITE);
+        c.set(TokenId::Wash, Rgb::WHITE);
+        for ink in [Rgb::BLACK, Rgb::WHITE] {
+            c.set(TokenId::Ink, ink);
+            c.set(TokenId::Ink3, ink);
+            let (fixed, _) = fix(&c);
+            for id in [TokenId::Ink, TokenId::Ink3] {
+                for ground in [Rgb::BLACK, Rgb::WHITE] {
+                    assert!(
+                        contrast(fixed.get(id), ground) >= TEXT_AA,
+                        "{ink:?} {id:?} {ground:?}"
+                    );
+                }
+            }
+            assert!(check(&fixed).is_empty(), "{:?}", check(&fixed));
+            assert_eq!(fix(&fixed), (fixed, Vec::new()));
+        }
     }
 
     #[test]

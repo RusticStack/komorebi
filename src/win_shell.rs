@@ -7,7 +7,7 @@
 //! stores message content; a toast's text lives only in the shell.
 //!
 //! Everything runs on the UI thread: [`Shell::new`] creates a hidden
-//! message-only window on the calling thread, whose messages are dispatched by
+//! window on the calling thread, whose messages are dispatched by
 //! the message loop the app already runs. Events reach the app through the
 //! callback given to `new`, always on that thread.
 //!
@@ -31,6 +31,7 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE, HWND, LPARAM, LRESULT,
@@ -44,8 +45,9 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_LARGE_ICON, NIIF_NONE, NIIF_USER, NIM_ADD,
-    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIIF_LARGE_ICON, NIIF_USER,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
@@ -62,6 +64,10 @@ use crate::notify::Target;
 const CLASS_NAME: &str = "KomorebiShellWindow";
 const MSG_TRAY: u32 = WM_APP + 1;
 const MSG_ACTIVATE: u32 = WM_APP + 2;
+const NIN_SELECT: u32 = 0x400;
+const NIN_KEYSELECT: u32 = 0x401;
+const NIN_BALLOONSHOW: u32 = 0x402;
+const NIN_BALLOONHIDE: u32 = 0x403;
 const NIN_BALLOONUSERCLICK: u32 = 0x405;
 const NIN_BALLOONTIMEOUT: u32 = 0x404;
 const ICON_ID: u32 = 1;
@@ -226,11 +232,84 @@ pub struct TrayLabels {
     pub quit: String,
 }
 
+/// A request can be queued while the previous banner is still clickable.
+/// Only a SHOW callback replaces the target of the visible banner.
+#[derive(Default)]
+struct ToastTargets {
+    visible: Option<Target>,
+    showing: bool,
+    pending: Option<Target>,
+    awaiting_show: usize,
+    waiting_since: Option<Instant>,
+}
+
+impl ToastTargets {
+    fn submitted(&mut self, target: Option<Target>) {
+        self.submitted_at(target, Instant::now());
+    }
+
+    fn submitted_at(&mut self, target: Option<Target>, now: Instant) {
+        // An accepted banner can be silently discarded. Don't let a lost
+        // callback disable message clicks for the lifetime of the app.
+        // Expire the unresolved batch on submission, without a timer.
+        if self
+            .waiting_since
+            .is_some_and(|start| now.saturating_duration_since(start) >= Duration::from_secs(120))
+        {
+            self.awaiting_show = 0;
+        }
+        if self.awaiting_show == 0 {
+            self.waiting_since = Some(now);
+        }
+        // Shell callbacks identify the icon, not the individual request.
+        // If several are pending, open the window without guessing a message.
+        self.pending = if self.awaiting_show == 0 {
+            target
+        } else {
+            None
+        };
+        self.awaiting_show = self.awaiting_show.saturating_add(1);
+    }
+
+    fn forget_account(&mut self, account: i64) {
+        self.visible = self.visible.filter(|t| t.account_id != account);
+        self.pending = self.pending.filter(|t| t.account_id != account);
+    }
+
+    fn callback(&mut self, event: u32) -> Option<Target> {
+        match event {
+            NIN_BALLOONSHOW => {
+                // One callback only accounts for one request. A third
+                // submission can race a second still waiting to be shown.
+                self.awaiting_show = self.awaiting_show.saturating_sub(1);
+                self.showing = true;
+                self.visible = self.pending.take();
+            }
+            NIN_BALLOONHIDE | NIN_BALLOONTIMEOUT => {
+                // Windows can send HIDE without SHOW for a suppressed
+                // request. TIMEOUT may arrive twice for a single banner.
+                if event == NIN_BALLOONHIDE && !self.showing {
+                    self.awaiting_show = self.awaiting_show.saturating_sub(1);
+                    self.pending = None;
+                }
+                self.showing = false;
+                self.visible = None;
+            }
+            NIN_BALLOONUSERCLICK => {
+                self.showing = false;
+                return self.visible.take();
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
 struct Inner {
     labels: TrayLabels,
     paused: bool,
     tooltip: String,
-    last_toast: Option<Target>,
+    toasts: ToastTargets,
     handler: Rc<dyn Fn(ShellEvent)>,
     /// The exe carries the brand tray icons ([`has_brand_tray_icons`]).
     brand: bool,
@@ -261,9 +340,13 @@ fn wide(s: &str) -> Vec<u16> {
 fn copy_wide(dst: &mut [u16], s: &str) {
     let max = dst.len().saturating_sub(1);
     let mut n = 0;
-    for u in s.encode_utf16().take(max) {
-        dst[n] = u;
-        n += 1;
+    for ch in s.chars() {
+        let end = n + ch.len_utf16();
+        if end > max {
+            break;
+        }
+        ch.encode_utf16(&mut dst[n..end]);
+        n = end;
     }
     if let Some(slot) = dst.get_mut(n) {
         *slot = 0;
@@ -396,22 +479,24 @@ fn emit(ev: ShellEvent) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         MSG_TRAY => {
+            // Version 4 puts the icon id in the high word and sends SELECT
+            // and CONTEXTMENU. Only handle button-up for the legacy protocol.
+            let legacy = lp as u32 >> 16 == 0;
             match (lp as u32) & 0xFFFF {
-                WM_LBUTTONUP => emit(ShellEvent::Open),
-                WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(hwnd),
-                NIN_BALLOONUSERCLICK => {
-                    let target =
-                        INNER.with(|i| i.borrow_mut().as_mut().and_then(|s| s.last_toast.take()));
-                    if let Some(t) = target {
-                        emit(ShellEvent::ToastClicked(t));
-                    }
-                }
-                NIN_BALLOONTIMEOUT => {
-                    INNER.with(|i| {
-                        if let Some(s) = i.borrow_mut().as_mut() {
-                            s.last_toast = None;
-                        }
+                NIN_SELECT | NIN_KEYSELECT => emit(ShellEvent::Open),
+                WM_LBUTTONUP if legacy => emit(ShellEvent::Open),
+                WM_CONTEXTMENU => show_menu(hwnd),
+                WM_RBUTTONUP if legacy => show_menu(hwnd),
+                event @ (NIN_BALLOONSHOW | NIN_BALLOONHIDE | NIN_BALLOONUSERCLICK
+                | NIN_BALLOONTIMEOUT) => {
+                    let target = INNER.with(|i| {
+                        i.borrow_mut()
+                            .as_mut()
+                            .and_then(|s| s.toasts.callback(event))
                     });
+                    if event == NIN_BALLOONUSERCLICK {
+                        emit(target.map_or(ShellEvent::Open, ShellEvent::ToastClicked));
+                    }
                 }
                 _ => {}
             }
@@ -433,7 +518,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_COPYDATA => {
-            // SAFETY: for WM_COPYDATA, WM_ENDSESSION, WM_QUERYENDSESSION, lParam points to a COPYDATASTRUCT that
+            // SAFETY: for WM_COPYDATA, lParam points to a COPYDATASTRUCT that
             // stays valid for the call.
             let Some(cds) = (unsafe { (lp as *const COPYDATASTRUCT).as_ref() }) else {
                 return 0;
@@ -466,6 +551,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         m if is_taskbar_created(m, TASKBAR_CREATED.load(Ordering::Relaxed)) => {
             // Explorer restarted and lost our icon; add it again.
+            INNER.with(|i| {
+                if let Some(s) = i.borrow_mut().as_mut() {
+                    s.toasts = ToastTargets::default();
+                }
+            });
             add_icon_for(hwnd);
             0
         }
@@ -543,11 +633,56 @@ fn add_icon_for(hwnd: HWND) -> bool {
         })
         .unwrap_or_default();
     let mut d = nid(hwnd);
-    d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     d.uCallbackMessage = MSG_TRAY;
     copy_wide(&mut d.szTip, &tip);
-    // SAFETY: d is fully initialised.
-    with_tray_icon(&mut d, |d| unsafe { Shell_NotifyIconW(NIM_ADD, d) != 0 })
+    with_tray_icon(&mut d, |d| {
+        // SAFETY: d is fully initialised and its icon stays live across both calls.
+        register_icon(d, |op, data| unsafe { Shell_NotifyIconW(op, data) != 0 })
+    })
+}
+
+/// Windows forgets the callback protocol whenever the icon is removed.
+/// A shell that declines version 4 can still use the legacy callbacks.
+fn register_icon(d: &NOTIFYICONDATAW, mut send: impl FnMut(u32, &NOTIFYICONDATAW) -> bool) -> bool {
+    if !send(NIM_ADD, d) {
+        return false;
+    }
+    let mut version = nid(d.hWnd);
+    version.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+    send(NIM_SETVERSION, &version);
+    true
+}
+
+/// An Explorer restart can lose the icon before TaskbarCreated reaches us.
+/// Only retry a rejected request. Windows chooses whether to show and sound
+/// an accepted notification, including when Do not disturb is on.
+fn submit_toast(
+    hwnd: HWND,
+    title: &str,
+    body: &str,
+    icon: Option<HICON>,
+    mut send: impl FnMut(&NOTIFYICONDATAW) -> bool,
+    restore: impl FnOnce(),
+) -> bool {
+    let mut d = nid(hwnd);
+    d.uFlags = NIF_INFO;
+    copy_wide(&mut d.szInfoTitle, title);
+    copy_wide(&mut d.szInfo, body);
+    d.dwInfoFlags = NIIF_INFO;
+    if let Some(icon) = icon {
+        d.hBalloonIcon = icon;
+        d.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
+    }
+    if send(&d) {
+        return true;
+    }
+    // Adding an already present icon may fail. Retry with the stock icon
+    // either way, in case only the custom image was refused.
+    restore();
+    d.hBalloonIcon = null_mut();
+    d.dwInfoFlags = NIIF_INFO;
+    send(&d)
 }
 
 impl Shell {
@@ -593,7 +728,7 @@ impl Shell {
                 labels,
                 paused: false,
                 tooltip: tooltip.to_string(),
-                last_toast: None,
+                toasts: ToastTargets::default(),
                 handler: Rc::new(handler),
                 brand,
                 light_taskbar: brand && read_light_taskbar(),
@@ -633,7 +768,7 @@ impl Shell {
             }
         });
         let mut d = nid(self.hwnd);
-        d.uFlags = NIF_TIP;
+        d.uFlags = NIF_TIP | NIF_SHOWTIP;
         copy_wide(&mut d.szTip, text);
         // SAFETY: d is fully initialised.
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
@@ -672,34 +807,49 @@ impl Shell {
         });
     }
 
+    /// Drop click destinations before a removed account's row ids can be reused.
+    pub fn forget_account(&self, account: i64) {
+        INNER.with(|i| {
+            if let Some(s) = i.borrow_mut().as_mut() {
+                s.toasts.forget_account(account);
+            }
+        });
+    }
+
     /// Shows a toast. `title` and `body` are already translated and already
-    /// reduced to the allowed content level by the caller. A click raises
-    /// [`ShellEvent::ToastClicked`] with `target`.
-    pub fn show_toast(&self, title: &str, body: &str, target: Option<Target>) {
+    /// reduced to the allowed content level by the caller. Returns whether
+    /// Windows accepted the request. Display and sound depend on Windows.
+    /// A test has no message target, so clicking it only opens the window.
+    pub fn show_toast(&self, title: &str, body: &str, target: Option<Target>) -> bool {
         // With the brand icons, the notification carries the seal (icon 1 at
         // the large icon size) as its image; otherwise Windows' default.
         let toast_icon = INNER.with(|i| {
             i.borrow_mut().as_mut().and_then(|s| {
-                s.last_toast = target;
                 if s.brand && s.toast_icon.is_null() {
                     s.toast_icon = load_icon(APP_ICON, true);
                 }
                 (s.brand && !s.toast_icon.is_null()).then_some(s.toast_icon)
             })
         });
-        let mut d = nid(self.hwnd);
-        d.uFlags = NIF_INFO;
-        copy_wide(&mut d.szInfoTitle, title);
-        copy_wide(&mut d.szInfo, body);
-        match toast_icon {
-            Some(icon) => {
-                d.hBalloonIcon = icon;
-                d.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
-            }
-            None => d.dwInfoFlags = NIIF_NONE,
+        let accepted = submit_toast(
+            self.hwnd,
+            title,
+            body,
+            toast_icon,
+            // SAFETY: the initialized notification and owned icon live across this call.
+            |d| unsafe { Shell_NotifyIconW(NIM_MODIFY, d) != 0 },
+            || {
+                self.add_icon();
+            },
+        );
+        if accepted {
+            INNER.with(|i| {
+                if let Some(s) = i.borrow_mut().as_mut() {
+                    s.toasts.submitted(target);
+                }
+            });
         }
-        // SAFETY: d is fully initialised.
-        unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
+        accepted
     }
 }
 
@@ -958,6 +1108,180 @@ mod tests {
         // The library's tests carry no resources 101 to
         // 104: the tray keeps icon 1 and notifications keep Windows' image.
         assert!(!has_brand_tray_icons());
+    }
+
+    #[test]
+    fn a_queued_banner_does_not_replace_the_visible_click_target() {
+        let first = Target {
+            account_id: 1,
+            message_id: 2,
+            folder_id: 3,
+            uidvalidity: 7,
+            uid: 4,
+        };
+        let second = Target {
+            message_id: 3,
+            uid: 5,
+            ..first
+        };
+        for event in [NIN_BALLOONUSERCLICK, NIN_BALLOONTIMEOUT, NIN_BALLOONHIDE] {
+            let mut toasts = ToastTargets::default();
+            toasts.submitted(Some(first));
+            toasts.callback(NIN_BALLOONSHOW);
+            toasts.submitted(Some(second));
+            assert_eq!(
+                toasts.callback(event),
+                (event == NIN_BALLOONUSERCLICK).then_some(first)
+            );
+            toasts.callback(NIN_BALLOONSHOW);
+            assert_eq!(toasts.callback(NIN_BALLOONUSERCLICK), Some(second));
+            assert_eq!(toasts.callback(NIN_BALLOONUSERCLICK), None);
+        }
+        let mut toasts = ToastTargets::default();
+        toasts.submitted(Some(first));
+        toasts.submitted(Some(second));
+        toasts.callback(NIN_BALLOONSHOW);
+        assert_eq!(toasts.callback(NIN_BALLOONUSERCLICK), None);
+    }
+
+    #[test]
+    fn a_suppressed_test_cannot_disable_future_mail_clicks() {
+        let target = Target {
+            account_id: 1,
+            message_id: 2,
+            folder_id: 3,
+            uidvalidity: 7,
+            uid: 8,
+        };
+        let now = Instant::now();
+        for hide in [true, false] {
+            let mut toasts = ToastTargets::default();
+            toasts.submitted_at(None, now);
+            let next = if hide {
+                toasts.callback(NIN_BALLOONHIDE);
+                now
+            } else {
+                now + Duration::from_secs(121)
+            };
+            toasts.submitted_at(Some(target), next);
+            toasts.callback(NIN_BALLOONSHOW);
+            assert_eq!(toasts.callback(NIN_BALLOONUSERCLICK), Some(target));
+        }
+    }
+
+    #[test]
+    fn removing_an_account_invalidates_visible_and_pending_clicks() {
+        let target = Target {
+            account_id: 1,
+            message_id: 2,
+            folder_id: 3,
+            uidvalidity: 7,
+            uid: 8,
+        };
+        let mut toasts = ToastTargets::default();
+        toasts.submitted(Some(target));
+        toasts.callback(NIN_BALLOONSHOW);
+        toasts.submitted(Some(Target { uid: 9, ..target }));
+        toasts.forget_account(target.account_id);
+        assert_eq!(toasts.callback(NIN_BALLOONUSERCLICK), None);
+        toasts.callback(NIN_BALLOONSHOW);
+        assert_eq!(toasts.callback(NIN_BALLOONUSERCLICK), None);
+    }
+
+    #[test]
+    fn overlapping_banners_stay_ambiguous_until_the_queue_drains() {
+        let target = |uid| Target {
+            account_id: 1,
+            message_id: i64::from(uid),
+            folder_id: 1,
+            uidvalidity: 7,
+            uid,
+        };
+        let mut toasts = ToastTargets::default();
+        toasts.submitted(Some(target(1)));
+        toasts.submitted(Some(target(2)));
+        toasts.callback(NIN_BALLOONSHOW);
+        toasts.submitted(Some(target(3)));
+        toasts.callback(NIN_BALLOONTIMEOUT);
+        toasts.callback(NIN_BALLOONSHOW);
+        // A click on the second banner must never open the third message.
+        assert_eq!(toasts.callback(NIN_BALLOONUSERCLICK), None);
+        toasts.callback(NIN_BALLOONSHOW);
+        assert_eq!(toasts.callback(NIN_BALLOONUSERCLICK), None);
+        toasts.submitted(Some(target(4)));
+        toasts.callback(NIN_BALLOONSHOW);
+        assert_eq!(toasts.callback(NIN_BALLOONUSERCLICK), Some(target(4)));
+    }
+
+    #[test]
+    fn every_successful_tray_add_requests_the_current_callback_protocol() {
+        let d = nid(null_mut());
+        for added in [true, false] {
+            let mut calls = Vec::new();
+            let registered = register_icon(&d, |op, data| {
+                calls.push(op);
+                assert_eq!(data.uID, ICON_ID);
+                if op == NIM_SETVERSION {
+                    // SAFETY: NIM_SETVERSION initializes this member of the union.
+                    assert_eq!(unsafe { data.Anonymous.uVersion }, NOTIFYICON_VERSION_4);
+                    return false; // still usable with legacy callbacks
+                }
+                added
+            });
+            assert_eq!(registered, added);
+            if added {
+                assert_eq!(calls, [NIM_ADD, NIM_SETVERSION]);
+            } else {
+                assert_eq!(calls, [NIM_ADD]);
+            }
+        }
+    }
+
+    #[test]
+    fn windows_receives_one_banner_with_sound_unless_the_shell_rejects_it() {
+        use windows_sys::Win32::UI::Shell::NIIF_NOSOUND;
+        // A stand-in handle, only inspected by the fake shell.
+        let icon = std::ptr::dangling_mut::<c_void>();
+        for accepted_on in [1, 2, 0] {
+            let mut attempts = 0;
+            let mut restores = 0;
+            let accepted = submit_toast(
+                null_mut(),
+                "Ana",
+                "Test mail",
+                Some(icon),
+                |d| {
+                    attempts += 1;
+                    assert_eq!(d.uFlags, NIF_INFO);
+                    assert_eq!(d.dwInfoFlags & NIIF_NOSOUND, 0);
+                    assert!(d.szInfoTitle.starts_with(&wide("Ana")));
+                    assert!(d.szInfo.starts_with(&wide("Test mail")));
+                    if attempts == 1 {
+                        assert_eq!(d.dwInfoFlags, NIIF_USER | NIIF_LARGE_ICON);
+                        assert_eq!(d.hBalloonIcon, icon);
+                    } else {
+                        assert_eq!(d.dwInfoFlags, NIIF_INFO);
+                        assert!(d.hBalloonIcon.is_null());
+                    }
+                    attempts == accepted_on
+                },
+                || restores += 1,
+            );
+            assert_eq!(accepted, accepted_on != 0);
+            assert_eq!(
+                (attempts, restores),
+                if accepted_on == 1 { (1, 0) } else { (2, 1) }
+            );
+        }
+    }
+
+    #[test]
+    fn copy_wide_never_splits_a_surrogate_pair() {
+        let mut b = [1u16; 4];
+        copy_wide(&mut b, "ab😀");
+        assert_eq!(&b[..3], wide("ab"));
+        copy_wide(&mut b, "a😀");
+        assert_eq!(b.as_slice(), wide("a😀"));
     }
 
     #[test]

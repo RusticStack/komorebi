@@ -1009,6 +1009,71 @@ mod port {
         assert_eq!(db.account_signatures(id).unwrap(), (Some(work), None));
     }
 
+    #[gpui::test]
+    fn long_outlook_signature_names_keep_distinct_defaults(cx: &mut TestAppContext) {
+        use komorebi::db::MAX_SIGNATURE_NAME;
+        let f = open(cx, "ob-import-long-names", with_outlook(), false);
+        let prefix = "Á".repeat(MAX_SIGNATURE_NAME);
+        let mut found = import::sample();
+        found.accounts.truncate(1);
+        for (sig, suffix) in found.signatures.iter_mut().zip(["X", "Y"]) {
+            sig.name = format!("{prefix}{suffix}");
+            sig.html = format!("<p>{suffix}</p>");
+            sig.images.clear();
+        }
+        found.accounts[0].new_signature = Some(found.signatures[0].name.clone());
+        found.accounts[0].reply_signature = Some(found.signatures[1].name.clone());
+        f.act(cx, |v, w, cx| {
+            v.set_outlook(found, cx);
+            v.open_import(w, cx);
+            v.continue_import(w, cx);
+        });
+        cx.run_until_parked();
+        let db = f.db();
+        assert_eq!(db.signatures().unwrap().len(), 2);
+        f.set(cx, |v| v.password_input(), "test");
+        f.act(cx, |v, w, cx| v.submit(w, cx));
+        cx.run_until_parked();
+        let id = cx
+            .read(|cx| f.view.read(cx).added())
+            .expect("account added");
+        let new = db.default_signature(id, false).unwrap().expect("new mail");
+        let reply = db.default_signature(id, true).unwrap().expect("replies");
+        assert_eq!(new.name, prefix);
+        assert_eq!(reply.name.chars().count(), MAX_SIGNATURE_NAME);
+        assert!(reply.name.ends_with(" (2)"));
+        assert_eq!(new.body_text.trim(), "X");
+        assert_eq!(reply.body_text.trim(), "Y");
+    }
+
+    #[gpui::test]
+    fn a_partial_signature_import_leaves_only_failures_ticked(cx: &mut TestAppContext) {
+        let f = open(cx, "ob-import-partial", with_outlook(), false);
+        let mut found = import::sample();
+        found.accounts.truncate(1);
+        found.signatures[0].html.clear();
+        found.signatures[0].images.clear();
+        f.act(cx, |v, w, cx| {
+            v.set_outlook(found, cx);
+            v.open_import(w, cx);
+            v.continue_import(w, cx);
+        });
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let v = f.view.read(cx);
+            assert_eq!(v.step(), Step::Import);
+            assert!(v.error.as_deref().is_some_and(|s| s.contains("Work")));
+            assert!(v.import_signature_rows()[0].ticked);
+            assert!(!v.import_signature_rows()[1].ticked);
+        });
+        f.act(cx, |v, w, cx| {
+            v.tick_signature(0, false, cx);
+            v.continue_import(w, cx);
+        });
+        cx.read(|cx| assert_eq!(f.view.read(cx).step(), Step::SignIn));
+        assert_eq!(f.db().signatures().unwrap().len(), 1);
+    }
+
     // ---- Gmail and the other app-password providers -------------------
 
     /// The password the last check got (one test writes it).

@@ -193,6 +193,8 @@ pub enum SettingsEvent {
     OpenLink(String),
     /// About > Show tips again.
     ShowTips,
+    /// General > Test notification. The main window owns the tray.
+    TestNotification,
     /// Privacy > Restart now: the cache's encryption changes at the next
     /// start; the shell starts a new copy and quits (the Slint app's
     /// `cachelock::restart`).
@@ -228,6 +230,8 @@ pub struct SettingsView {
     pub(crate) s: Settings,
     pub(crate) accounts: Vec<Account>,
     pub(crate) message: Option<Message>,
+    pub(crate) notification_check: Option<crate::tray::NotificationCheck>,
+    notification_anchor: gpui::ScrollAnchor,
     /// An account's page, while it shows.
     pub(crate) editor: Option<Entity<AccountEditor>>,
     /// Add account: the setup flow, inside Settings, while it shows.
@@ -238,6 +242,8 @@ pub struct SettingsView {
     pub(crate) theme_note: Option<String>,
     /// Appearance > Background: its sliders, once the page has shown.
     pub(crate) background_ui: Option<background::BackgroundUi>,
+    /// Dropping the pending choice cancels its handoff to the UI thread.
+    picture_task: Option<gpui::Task<()>>,
     /// What the shell reported of each account's workers.
     pub(crate) lines: HashMap<i64, AccountLine>,
     /// About > Updates: the shell's updater view.
@@ -263,6 +269,7 @@ impl SettingsView {
     /// Settings over cache `db` (the window's connection).
     pub fn new(db: Db, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let sigs = cx.new(|cx| SignaturesPage::new(db.clone(), window, cx));
+        let scroll = ScrollHandle::new();
         let mut view = Self {
             s: db.settings().unwrap_or_default(),
             accounts: db.accounts().unwrap_or_default(),
@@ -270,17 +277,20 @@ impl SettingsView {
             db,
             section: Section::Accounts,
             message: None,
+            notification_check: None,
+            notification_anchor: gpui::ScrollAnchor::for_handle(scroll.clone()),
             editor: None,
             adding: None,
             customising: None,
             theme_note: None,
             background_ui: None,
+            picture_task: None,
             lines: HashMap::new(),
             updates: None,
             sigs: sigs.clone(),
             rules: None,
             focus: cx.focus_handle(),
-            scroll: ScrollHandle::new(),
+            scroll,
             _subscriptions: Vec::new(),
         };
         view._subscriptions.push(cx.subscribe(
@@ -331,6 +341,18 @@ impl SettingsView {
         &self.sigs
     }
 
+    /// Keep the result in view when the button was near the bottom edge.
+    pub(crate) fn show_notification_check(
+        &mut self,
+        result: crate::tray::NotificationCheck,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.notification_check = Some(result);
+        self.notification_anchor.scroll_to(window, cx);
+        cx.notify();
+    }
+
     /// Show a section (closing the account form).
     pub fn show(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
         self.editor = None;
@@ -338,6 +360,7 @@ impl SettingsView {
         self.close_theme_editor(cx);
         self.section = section;
         self.message = None;
+        self.notification_check = None;
         self.reload(cx);
         // The rules page reads its rules and its activity as it opens.
         if section == Section::Rules

@@ -76,13 +76,25 @@ fn real_lookup(email: &str) -> Outcome {
     komorebi::mail::discover::discover(email, &komorebi::mail::discover::system_lookups())
 }
 
-/// Outlook's accounts and signatures. Nothing during a snapshot: it shows
-/// made-up ones (`ob-import`), never this PC's.
+/// Offline demos and UI Automation open a real window without taking a
+/// snapshot. They must use the same synthetic-only import list as snapshots.
 fn real_outlook() -> komorebi::import::outlook::Found {
-    if komorebi::dev_var("KOMOREBI_SNAPSHOT").is_some() {
+    find_outlook(
+        komorebi::dev_var("KOMOREBI_OFFLINE").is_some(),
+        komorebi::dev_var("KOMOREBI_SNAPSHOT").is_some(),
+        komorebi::import::outlook::discover,
+    )
+}
+
+fn find_outlook(
+    offline: bool,
+    snapshot: bool,
+    discover: FindOutlook,
+) -> komorebi::import::outlook::Found {
+    if offline || snapshot {
         return komorebi::import::outlook::Found::default();
     }
-    komorebi::import::outlook::discover()
+    discover()
 }
 
 /// Fakes that touch nothing and refuse what would need the outside world.
@@ -125,4 +137,16 @@ pub fn refusing() -> Services {
 /// The services in use.
 pub fn get(cx: &App) -> Services {
     cx.try_global::<Services>().copied().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn offline_windows_and_snapshots_never_read_outlook() {
+        for (offline, snapshot) in [(true, false), (true, true), (false, true)] {
+            let found =
+                super::find_outlook(offline, snapshot, || panic!("unexpected Outlook discovery"));
+            assert!(found.is_empty());
+        }
+    }
 }

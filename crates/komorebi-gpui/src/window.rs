@@ -92,8 +92,6 @@ pub struct MainWindow {
     /// The workers, the tray and the timers were started (after the first
     /// frame, or at once for a window that starts hidden).
     work_started: bool,
-    /// The window is in front (the taskbar flash, the toasts).
-    active: bool,
     /// Started hidden (`--minimized`) and not shown since: GPUI applies
     /// the saved place on the first activation, so that show must not go
     /// through `ShowWindow` first (`show_window`).
@@ -135,9 +133,8 @@ impl MainWindow {
             // The title and caption glyphs dim while another window is in
             // front. Coming back (from Windows' Settings, say) re-reads the
             // appearance settings: animation effects send GPUI no message.
-            cx.observe_window_activation(window, |this, window, cx| {
-                this.active = window.is_window_active();
-                if this.active {
+            cx.observe_window_activation(window, |_, window, cx| {
+                if window.is_window_active() {
                     feeds::refresh_from_windows(cx);
                 }
                 // Alt held while the window left: the release goes elsewhere.
@@ -189,26 +186,30 @@ impl MainWindow {
         // A sync that removed messages (a vanished folder, a removed
         // account) marks their tabs.
         if let Some(hub) = &hub {
-            subscriptions.push(cx.subscribe(hub, |this, _, event, cx| match event {
-                crate::views::mail::hub::HubEvent::Changed => {
-                    this.mark_gone_tabs(cx);
-                    this.push_states(cx);
-                    this.check_new_mail(cx);
-                }
-                // The check timer ran: Contacts' CardDAV passes that are due.
-                crate::views::mail::hub::HubEvent::Tick => {
-                    if let Some(contacts) = &this.contacts {
-                        contacts.update(cx, |c, cx| c.timer_tick(cx));
+            subscriptions.push(cx.subscribe_in(
+                hub,
+                window,
+                |this, _, event, window, cx| match event {
+                    crate::views::mail::hub::HubEvent::Changed => {
+                        this.mark_gone_tabs(cx);
+                        this.push_states(cx);
+                        this.check_new_mail(window, cx);
                     }
-                }
-                // The What's new bar was closed or acted on: told.
-                crate::views::mail::hub::HubEvent::WhatsNew => {
-                    if let Some(db) = &this.db {
-                        updates::whats_new::seen(db);
+                    // The check timer ran: Contacts' CardDAV passes that are due.
+                    crate::views::mail::hub::HubEvent::Tick => {
+                        if let Some(contacts) = &this.contacts {
+                            contacts.update(cx, |c, cx| c.timer_tick(cx));
+                        }
                     }
-                }
-                _ => {}
-            }));
+                    // The What's new bar was closed or acted on: told.
+                    crate::views::mail::hub::HubEvent::WhatsNew => {
+                        if let Some(db) = &this.db {
+                            updates::whats_new::seen(db);
+                        }
+                    }
+                    _ => {}
+                },
+            ));
         }
         let updater = db.clone().map(|db| cx.new(|_| Updater::new(db)));
         if let Some(updater) = &updater {
@@ -283,7 +284,6 @@ impl MainWindow {
             exit_code: init.exit_code,
             first_frame_seen: false,
             work_started: false,
-            active: window.is_window_active(),
             never_shown: false,
             focus,
             tabs: Tabs::default(),
@@ -374,10 +374,9 @@ impl MainWindow {
         }
     }
 
-    /// The new inbox mail since the last look notifies (found by message
-    /// id, so a read and a new message in one pass still say so).
-    fn check_new_mail(&mut self, cx: &mut Context<Self>) {
-        let active = self.active;
+    /// Also check when a read and a delivery leave the unread count unchanged.
+    fn check_new_mail(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let active = tray::focused_for_mail(window);
         if let Some(tray) = &self.tray {
             tray.update(cx, |t, _| {
                 t.check_new(active);
@@ -389,7 +388,7 @@ impl MainWindow {
     fn on_mail(&mut self, event: &MailEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             MailEvent::Unread(n) => {
-                let active = window.is_window_active();
+                let active = tray::focused_for_mail(window);
                 if let Some(tray) = &self.tray {
                     tray.update(cx, |t, _| t.set_unread(*n as usize, active));
                 }
@@ -428,6 +427,14 @@ impl MainWindow {
     fn on_tray(&mut self, event: &TrayEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             TrayEvent::Show => self.show_window(window),
+            TrayEvent::PauseChanged => {
+                if let Some(settings) = self.settings() {
+                    settings.update(cx, |s, cx| {
+                        s.notification_check = None;
+                        cx.notify();
+                    });
+                }
+            }
             TrayEvent::CheckMail => {
                 if let Some(hub) = &self.hub {
                     hub.update(cx, |hub, cx| hub.refresh(cx));
@@ -1144,6 +1151,73 @@ mod tests {
         for want in [Some(Place::Settings), None] {
             in_window(cx, window, |window, cx| press(window, &["ctrl-,"], cx));
             assert_eq!(view.read_with(cx, |v, _| v.place()), want);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn settings_notification_test_reaches_the_tray_without_an_os_icon(cx: &mut TestAppContext) {
+        use crate::tray::NotificationCheck;
+        use crate::views::settings::{Section, SettingsEvent};
+        let (_cache, db, _) = test_support::seeded("testing-notifications", 3);
+        test_support::init_app(cx);
+        let (window, view) = test_support::open_main(cx, test_support::init(Some(db)));
+        in_window(cx, window, |window, cx| {
+            view.update(cx, |v, cx| v.show_place(Place::Settings, window, cx));
+            let settings = view.read(cx).settings().unwrap();
+            settings.update(cx, |s, cx| s.show(Section::General, window, cx));
+        });
+        let settings = view.read_with(cx, |v, _| v.settings().unwrap());
+        // The headless shell never registers a tray icon, even if pause was saved.
+        for (enabled, paused, expected) in [
+            ("0", "0", NotificationCheck::Off),
+            ("1", "1", NotificationCheck::Unavailable),
+            ("1", "0", NotificationCheck::Unavailable),
+        ] {
+            cx.update(|cx| {
+                settings.update(cx, |s, cx| {
+                    s.db.set_setting("notify", enabled).unwrap();
+                    s.db.set_setting("notify_paused", paused).unwrap();
+                    s.reload(cx);
+                    cx.emit(SettingsEvent::TestNotification);
+                });
+            });
+            cx.run_until_parked();
+            cx.read(|cx| assert_eq!(settings.read(cx).notification_check, Some(expected)));
+        }
+        in_window(cx, window, |window, cx| {
+            view.update(cx, |v, cx| v.on_tray(&TrayEvent::PauseChanged, window, cx));
+            assert!(settings.read(cx).notification_check.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn leaving_settings_clears_the_colour_preview(cx: &mut TestAppContext) {
+        use crate::theme::{ActiveTokens as _, Scheme};
+        let (_cache, db, _) = test_support::seeded("theme-preview", 3);
+        test_support::init_app(cx);
+        let (window, view) = test_support::open_main(cx, test_support::init(Some(db)));
+        for next in [None, Some(Place::Contacts)] {
+            in_window(cx, window, |window, cx| {
+                view.update(cx, |v, cx| v.show_place(Place::Settings, window, cx));
+                let settings = view.read(cx).settings().expect("Settings open");
+                settings.update(cx, |s, cx| s.open_theme_editor(window, cx));
+                let editor = settings
+                    .read(cx)
+                    .theme_editor()
+                    .expect("editor open")
+                    .clone();
+                editor.update(cx, |e, cx| e.set_scheme(Scheme::Dark, window, cx));
+                assert_eq!(cx.tokens().scheme, Scheme::Dark);
+            });
+            in_window(cx, window, |window, cx| match next {
+                Some(place) => view.update(cx, |v, cx| v.show_place(place, window, cx)),
+                None => press(window, &["ctrl-,"], cx),
+            });
+            cx.read(|cx| {
+                assert_eq!(view.read(cx).place(), next);
+                assert_eq!(cx.theme_input().expect("installed theme").preview, None);
+                assert_eq!(cx.tokens().scheme, Scheme::Light);
+            });
         }
     }
 

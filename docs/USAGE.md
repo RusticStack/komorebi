@@ -1,6 +1,6 @@
 # Using Komorebi
 
-Adding an account, installing, and the keyboard.
+Add an account, manage new-mail alerts, install Komorebi and use the keyboard.
 
 ## Add an account
 
@@ -10,8 +10,9 @@ lines on what Komorebi is, and the links "Need help?" (this section),
 Adding an account takes three short steps, with the steps remaining shown
 above them (Settings → Accounts → Add account opens the same steps):
 
-1. **Your email.** Continue checks the address. For purelymail.com and
-   postale.io the settings are built in; for any other domain Komorebi
+1. **Your email.** Continue checks the address. Komorebi has built-in
+   settings for [listed providers](FEATURES.md), including Gmail, iCloud,
+   mail.com, Purelymail and Postale.io. For other domains Komorebi
    looks them up from your domain (DNS: its MX records, which name the
    provider when a listed one hosts your domain, then SRV records, then its
    autoconfig page; only the domain name is sent, never the password), and
@@ -84,6 +85,41 @@ account says it needs Microsoft sign-in, which Komorebi doesn't have yet.
 Outlook used and Outlook's default signatures for new mail and replies.
 The new Outlook keeps everything online, so it has nothing on this PC to
 import.
+
+## New-mail notifications and tray mode
+
+Komorebi asks Windows to show a banner when new unread mail reaches your
+Inbox while the window is in the background, minimized or hidden in the
+tray. The first download stays quiet. Rules that move mail out of the
+Inbox or mark it read also keep it out of notifications.
+
+In **Settings → General**, **Notifications for new mail** and **Show the
+sender and subject** start on. Turn off the second switch to hide message
+details on a shared screen. **Flash the taskbar button** is independent
+and starts off.
+
+To keep checking mail after you close the window, turn on **Keep running
+in the notification area**. Click the tray icon to reopen Komorebi or
+right-click it and choose **Quit** to stop checking mail.
+
+Choose **Test notification** in Settings > General to try a banner while
+the window is open. The test uses sample text, sends no email and leaves
+your mail unread. It checks the Windows notification path independently
+of individual accounts. Windows can accept a request without displaying
+a banner or playing a sound.
+
+If the button flashes but you see no banner or hear no sound, check these
+settings before the next delivery.
+
+1. Right-click Komorebi in the tray and make sure **Pause notifications**
+   is unchecked. This choice survives a restart.
+2. Check **Notifications for new mail** in General and **Notifications for
+   this account** under Settings → Accounts → your account.
+3. In Windows 11, open **Settings → System → Notifications**. Check
+   **Do not disturb**, then check the banner and sound choices for Komorebi
+   if it appears in the list. Windows controls both. A [Windows 11 tray
+   banner](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shell_notifyiconw)
+   can disappear without leaving a notification in Notification Center.
 
 ## Install
 

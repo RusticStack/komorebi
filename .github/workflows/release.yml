@@ -3,12 +3,12 @@ name: Release
 # A CI release build that Authenticode signing (SignPath) can sign.
 #
 # Runs when a version tag (v*) is pushed, or by hand (Actions > Release >
-# Run workflow). It tests, builds the release exe (komorebi.exe, Komorebi
-# 1.0), checks its size against 21,500,000 bytes, builds the installer
+# Run workflow). It builds the release exe (komorebi.exe), checks its
+# size against 21,500,000 bytes, runs boot checks, builds the installer
 # around it, and keeps the UNSIGNED exe and installer as workflow artifacts
 # with stable names (unsigned-exe, unsigned-installer), which a SignPath
-# signing request takes as input. Then it attaches the packages to a DRAFT
-# release. It never publishes a release.
+# signing request takes as input. Tags and manual draft requests attach
+# packages only if the version has no release yet. It never publishes.
 #
 # The in-app update signature (Ed25519) is NOT made here: the private key
 # never goes to CI. It stays a manual local step on the maintainer's
@@ -43,7 +43,7 @@ jobs:
       contents: write
       actions: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust (1.95.0, pinned in rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@master
@@ -118,7 +118,7 @@ jobs:
       # signs this first, because the installer wraps the exe.
       - name: Upload the unsigned exe
         id: upload-exe
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: unsigned-exe
           path: target/release/komorebi.exe
@@ -162,7 +162,7 @@ jobs:
 
       - name: Upload the unsigned installer
         id: upload-installer
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: unsigned-installer
           path: dist/komorebi-${{ steps.version.outputs.version }}-setup.exe
@@ -231,7 +231,7 @@ jobs:
           Set-Content -Encoding utf8 (Join-Path $env:RUNNER_TEMP 'notes.md') $m.Groups[1].Value.Trim()
 
       - name: Keep the packages
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: komorebi-${{ steps.version.outputs.version }}
           path: |
@@ -243,13 +243,21 @@ jobs:
 
       # A draft only: the maintainer reviews it, replaces the files with
       # the signed ones, adds the update signature files and publishes.
-      - name: Attach to a draft release
+      - name: Create a draft for a new version
         if: github.ref_type == 'tag' || inputs.create_draft
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $v = '${{ steps.version.outputs.version }}'
+          # A local publication can trigger this workflow by creating the tag.
+          # Include drafts as well as published releases. Leave reviewed files intact.
+          $tags = @(gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --paginate --jq '.[].tag_name')
+          if ($LASTEXITCODE -ne 0) { throw 'checking existing releases failed' }
+          if ("v$v" -cin $tags) {
+            Write-Host "Release or draft v$v already exists. Packages are available in the workflow artifacts."
+            return
+          }
           $files = Get-ChildItem dist -File | ForEach-Object FullName
           gh release create "v$v" --draft --title "Komorebi $v" `
             --notes-file (Join-Path $env:RUNNER_TEMP 'notes.md') `

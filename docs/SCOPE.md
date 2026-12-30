@@ -57,8 +57,8 @@ These features are out of scope. They are not deferred: they are not
 planned.
 
 - AI features of any kind, and telemetry.
-- OAuth, Gmail and Microsoft 365 sign-in. Nothing is discovered in the
-  background: looking an account's domain up (DNS SRV, the domain's
+- OAuth and Microsoft sign-in. Gmail uses an app password where available.
+  Looking an account's domain up (DNS MX and SRV, the domain's
   autoconfig page) happens only when the user presses "Find settings" (or
   Continue on the first-run email step for a domain that is not a preset),
   never sends the password, and is refused in offline mode.
@@ -88,22 +88,18 @@ planned.
   the old non-goal): PNG, JPEG, GIF and WebP pictures carried in the message
   itself (`multipart/related`, `cid:`), never SVG and never a picture
   fetched from the network.
-- A calendar: no agenda, day, week or month views, no event editing, no
-  CalDAV sync, no event reminders and no adding an invitation to a calendar.
-  The calendar of 0.7 is not in 1.0 (owner decision, 2026-11-06); it is
-  planned to return in 1.1.0, and its library code (`src/cal`,
-  `src/dav/caldav`, the calendar tables and their tests) stays in the tree,
-  compiling and tested, for that. A
-  meeting invitation in a message is still shown on a card, and Save .ics
-  hands the event to the calendar app you use.
-- Windows beyond the main one and its read-only message windows. Closing the
-  main window closes every window and ends the app. No dragging tabs out into
-  windows, no split view inside one window.
+- Calendar views, event editing, CalDAV sync and reminders. Keep the calendar
+  library (`src/cal`, `src/dav/caldav`, tables and tests) compiling and tested.
+  Meeting invitations still appear on a card. Save .ics hands the event to
+  the calendar app you use.
+- Dragging tabs out into windows or splitting a window into multiple views.
+  Messages and drafts can open in separate windows. With close to tray on,
+  closing the main window hides it and keeps Komorebi running.
 
 ## Supported providers
 
-Built-in presets exist for [Purelymail](https://purelymail.com) and
-[Postale.io](https://postale.io). Any other IMAP/SMTP server can be added
+The [provider list](FEATURES.md) includes Gmail, iCloud, Fastmail,
+mail.com, Purelymail and Postale.io. Other IMAP/SMTP servers can be added
 with manual settings (TLS or STARTTLS only; plaintext connections are
 refused; an SMTP relay without sign-in is allowed, over TLS only). The
 local cache can be encrypted on request (Settings > Privacy, off by

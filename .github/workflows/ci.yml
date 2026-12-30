@@ -28,7 +28,7 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: windows-2025
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # rust-toolchain.toml pins 1.95.0 with rustfmt + clippy; the
       # dtolnay action ignores that file, so pass the pieces explicitly.
@@ -72,8 +72,11 @@ jobs:
       - name: GPUI lints
         run: cargo xtask lint
 
-      # The library (unit and integration tests).
+      # The reader tests use the real layout deadlines. Give each test
+      # the runner to itself so concurrent renders don't exhaust them.
       - name: cargo test
+        env:
+          RUST_TEST_THREADS: "1"
         run: cargo test --locked
 
       # The app's tests run on GPUI's headless test platform; the DirectX
@@ -157,7 +160,7 @@ jobs:
       - name: Upload the boot snapshot
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: boot-snapshot
           path: |
@@ -175,7 +178,7 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: windows-2025
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust (1.95.0, pinned in rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@master
