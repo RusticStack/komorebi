@@ -151,8 +151,8 @@ Run anyway.
 `SHA256SUMS`. In PowerShell, compare:
 
 ```powershell
-(Get-FileHash .\komorebi-1.1.2-setup.exe -Algorithm SHA256).Hash.ToLower()
-Select-String komorebi-1.1.2-setup.exe .\SHA256SUMS
+(Get-FileHash .\komorebi-1.1.3-setup.exe -Algorithm SHA256).Hash.ToLower()
+Select-String komorebi-1.1.3-setup.exe .\SHA256SUMS
 ```
 
 How releases are made, signed and published is in
