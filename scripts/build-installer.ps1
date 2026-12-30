@@ -1,9 +1,9 @@
 # Compiles the Windows installer around a built komorebi.exe and prints the
 # installer's SHA-256.
 #
-#   pwsh scripts/build-installer.ps1 [-Exe target\release\komorebi.exe] [-Version 1.1.2] [-OutDir dist]
+#   pwsh scripts/build-installer.ps1 [-Exe target\release\komorebi.exe] [-Version 1.1.3] [-OutDir dist]
 #
-# Needs Inno Setup 6.3 or later (ISCC.exe on PATH or in its usual folders;
+# Needs Inno Setup 6.3 or later (ISCC.exe on PATH or in a usual folder;
 # winget install JRSoftware.InnoSetup). The version defaults to the one
 # inside the exe. Output: dist\komorebi-<version>-setup.exe. -OutDir puts the
 # setup in another folder than dist.
@@ -24,10 +24,13 @@ if (-not $iscc) {
     $iscc = @(
         "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
         "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
-        "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+        "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+        "$env:ProgramFiles\Inno Setup 7\ISCC.exe",
+        "${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe",
+        "$env:LOCALAPPDATA\Programs\Inno Setup 7\ISCC.exe"
     ) | Where-Object { Test-Path $_ } | Select-Object -First 1
 }
-if (-not $iscc) { throw 'Inno Setup 6 not found (winget install JRSoftware.InnoSetup)' }
+if (-not $iscc) { throw 'Inno Setup 6.3 or later not found (winget install JRSoftware.InnoSetup)' }
 
 # The script takes komorebi.exe from a folder, by that name.
 $stage = Join-Path ([IO.Path]::GetTempPath()) "komorebi-installer-$([guid]::NewGuid())"

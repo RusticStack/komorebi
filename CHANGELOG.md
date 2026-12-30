@@ -5,7 +5,12 @@ All notable changes to Komorebi are recorded here. The format follows
 follow [Semantic Versioning](https://semver.org/). Each entry says what it
 changes in the local data (the cache, its folders and Credential Manager).
 
-## [Unreleased]
+## [1.1.3] - 2026-12-30
+
+Komorebi 1.1.3 fixes missed new-mail alerts when the app is in the
+Windows tray. To try a sample alert, go to **Settings > General > Banner
+and sound** and choose **Test notification**. Your accounts, mail and
+settings carry over.
 
 ### Added
 
