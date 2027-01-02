@@ -1,0 +1,111 @@
+schema: 1
+on:
+  push: { branches: [main] }
+  pull_request: {}
+  manual: true
+concurrency: { group: "${{ event.key }}", cancel_in_progress: true }
+jobs:
+  # Komorebi is a Windows app: VS Build Tools 2022 (MSVC and the Windows SDK) are what rusqlite's bundled
+  # SQLite build and the exe's resources need, and the SDK's fxc.exe compiles the shaders of the app's
+  # release build (docs/GPUI-BUILD.md).
+  build:
+    runs_on: { os: windows, labels: [egress] }
+    resources: { cpu: 4, memory: "8GiB", disk: "30GiB" }
+    timeout: 2h
+    artifacts:
+      - name: boot-snapshot
+        paths: [boot/gpui-boot.png, boot/gpui-boot.png.log, boot/gpui-boot-mail.png, boot/gpui-boot-mail.png.log, boot/gpui-uia.txt]
+        when: always
+    env:
+      CARGO_HOME: C:/cache/cargo
+      CARGO_INCREMENTAL: "0"
+      # The machine has 20 GiB free, and full debug information takes more.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    cache:
+      - name: crates-windows
+        class: downloads
+        key: "crates-windows-${{ hash_files('Cargo.lock') }}"
+        paths: [/cache/cargo]
+    steps:
+      # The version and the components are in rust-toolchain.toml.
+      - { id: toolchain, run: rustup toolchain install --profile minimal }
+      # The app's release build compiles its shaders with the Windows SDK's fxc.exe and finds the newest SDK
+      # by itself; this says which one, and fails early with a clear message when there is none.
+      - { id: fxc, run: ./scripts/find-fxc.ps1 }
+      - { id: fmt, run: cargo fmt --all --check }
+      # Lints in the workspace (not the vendored third_party crates) are errors.
+      - { id: clippy, run: cargo clippy --workspace --all-targets --locked -- -D warnings }
+      # The app on its own, so a clippy-only pass never hides a build error.
+      - { id: check-app, run: cargo check -p komorebi-gpui --all-targets --locked }
+      # The app's source lints (xtask/src/lint.rs, docs/GPUI-TESTING.md).
+      - { id: gpui-lints, run: cargo xtask lint }
+      # The reader tests use the real layout deadlines. Give each test the machine to itself so
+      # concurrent renders don't exhaust them.
+      - { id: test, run: cargo test --locked, env: { RUST_TEST_THREADS: "1" } }
+      # GPUI's headless test platform; the DirectX pre-flight test uses WARP, so no GPU is needed.
+      - id: test-app
+        run: |
+          cargo test -p komorebi-gpui -p komorebi-i18n --locked
+          cargo test -p xtask --locked
+      # The exact-pinned renderer crates must stay single copies.
+      - id: pins
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          ./scripts/check-pins.ps1
+          exit $LASTEXITCODE
+      - { id: release, run: cargo build --release --locked -p komorebi-gpui }
+      # The product budget (xtask/src/size.rs).
+      - { id: size, run: cargo xtask size }
+      # One RT_MANIFEST (docs/GPUI-BUILD.md "The manifest").
+      - id: manifest
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          ./scripts/check-manifest.ps1 target/release/komorebi.exe
+          if ($LASTEXITCODE -ne 0) { throw 'komorebi.exe manifest' }
+      # The app's boot check: offline on a new throwaway cache, drawn with WARP, its first frame captured
+      # and checked. There is a desktop here, so nothing is skipped. -Fallback: a blank first run is tried
+      # again with GPUI_DISABLE_DIRECT_COMPOSITION=1; the log says which mode passed.
+      - id: boot
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          New-Item -ItemType Directory -Force boot | Out-Null
+          ./scripts/gpui-boot-check.ps1 -Exe target/release/komorebi.exe -Cache (Join-Path $env:TEMP 'gpui-boot.sqlite3') -Out "$PWD\boot\gpui-boot.png" -Warp -Fallback
+          if ($LASTEXITCODE -ne 0) { throw "GPUI boot check failed (exit $LASTEXITCODE)" }
+      # The same on a seeded cache with the newest message open (snapshot::blank_panes).
+      - id: boot-seeded
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $db = Join-Path $env:TEMP 'gpui-seed.sqlite3'
+          cargo run --release --locked --example seed -- $db 2000
+          if ($LASTEXITCODE -ne 0) { throw 'seeding failed' }
+          ./scripts/gpui-boot-check.ps1 -Exe target/release/komorebi.exe -Cache $db -Out "$PWD\boot\gpui-boot-mail.png" -Warp -Fallback -Select 0
+          if ($LASTEXITCODE -ne 0) { throw "GPUI seeded boot check failed (exit $LASTEXITCODE)" }
+      # What UI Automation (Narrator) reads on the GPUI window. Informational, as before.
+      - id: uia
+        may_fail: true
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          ./scripts/gpui-uia-check.ps1 -Exe target/release/komorebi.exe -Cache (Join-Path $env:TEMP 'gpui-uia.sqlite3') -Warp -DumpPath "$PWD\boot\gpui-uia.txt"
+          if ($LASTEXITCODE -ne 0) { throw "UIA check failed (exit $LASTEXITCODE)" }
+  # Licenses (deny.toml) and RustSec advisories for the Windows graph of the whole workspace. No compile here.
+  deny:
+    runs_on: { os: windows, labels: [egress] }
+    resources: { cpu: 4, memory: "8GiB", disk: "20GiB" }
+    timeout: 20m
+    env:
+      CARGO_HOME: C:/cache/cargo
+    cache:
+      - name: crates-windows
+        class: downloads
+        key: "crates-windows-${{ hash_files('Cargo.lock') }}"
+        paths: [/cache/cargo]
+    steps:
+      - { id: toolchain, run: rustup toolchain install --profile minimal }
+      # Cargo finds it in the bin directory of its home.
+      - id: cargo-deny
+        shell: bash
+        run: |
+          mkdir -p /c/cache/cargo/bin
+          curl -fsSL https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-pc-windows-msvc.tar.gz \
+            | tar -xz -C /c/cache/cargo/bin --strip-components 1
+      - { id: deny, run: cargo deny --workspace --locked check licenses advisories }
